@@ -13,3 +13,7 @@ venv/
 *.pcapng
 !captures/*.pcap
 !captures/*.pcapng
+_build_defaults.py
+build/
+dist/
+*.spec

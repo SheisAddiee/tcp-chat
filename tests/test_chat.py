@@ -314,5 +314,51 @@ class ChatServerTests(unittest.TestCase):
             self.assertEqual(c.recv_type("message")["text"], "hi everyone")
 
 
+    # ---- public deployment features ----
+
+    def test_new_user_receives_recent_public_history(self):
+        alice = self.client("alice")
+        bob = self.client("bob")
+        alice.send({"type": "message", "text": "first"})
+        alice.send({"type": "private", "to": "bob", "text": "secret"})
+        alice.send({"type": "message", "text": "second"})
+        bob.recv_type("private")
+        self.assertEqual(alice.recv_type("message")["text"], "first")
+        self.assertEqual(alice.recv_type("message")["text"], "second")
+        carol = RawClient(self.port)
+        self.clients.append(carol)
+        reply = carol.join("carol")
+        texts = [m["text"] for m in reply["history"]]
+        self.assertEqual(texts, ["first", "second"])  # private message not kept
+
+    def test_history_is_capped(self):
+        self.server.history = server_module.deque(maxlen=3)
+        alice = self.client("alice")
+        for i in range(5):
+            alice.send({"type": "message", "text": f"m{i}"})
+            alice.recv_type("message")
+        reply = RawClient(self.port)
+        self.clients.append(reply)
+        texts = [m["text"] for m in reply.join("bob")["history"]]
+        self.assertEqual(texts, ["m2", "m3", "m4"])
+
+    def test_per_ip_connection_limit(self):
+        limit = server_module.MAX_PER_IP
+        ip = "203.0.113.7"   # documentation address; loopback is exempt
+        claims = [self.server._claim_ip(ip) for _ in range(limit + 1)]
+        self.assertEqual(claims, [True] * limit + [False])
+        self.server._release_ip(ip)
+        self.assertTrue(self.server._claim_ip(ip))
+        for _ in range(limit):
+            self.server._release_ip(ip)
+        self.assertNotIn(ip, self.server.per_ip)
+        self.assertTrue(all(self.server._claim_ip("127.0.0.1") for _ in range(limit + 5)))
+
+    def test_blocked_ip_refused(self):
+        self.server.blocked = {"198.51.100.9"}
+        self.assertFalse(self.server._claim_ip("198.51.100.9"))
+        self.assertTrue(self.server._claim_ip("198.51.100.10"))
+
+
 if __name__ == "__main__":
     unittest.main()

@@ -1,0 +1,109 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+  <title>TCP Chat</title>
+  <meta name="description" content="A live public chat room running on a hand-built TCP socket server. Join from your browser or from the terminal.">
+  <meta name="theme-color" content="#0f1419">
+  <link rel="icon" href="favicon.svg" type="image/svg+xml">
+  <link rel="stylesheet" href="style.css">
+  <script src="app.js" defer></script>
+</head>
+<body>
+
+<!-- ============================== join screen ============================== -->
+<main id="join-view" class="join">
+  <section class="join-card">
+    <div class="brand">
+      <span class="brand-mark" aria-hidden="true">
+        <svg viewBox="0 0 32 32"><path d="M4 9h10M18 9h10M4 16h24M4 23h6M14 23h14" /></svg>
+      </span>
+      <div>
+        <h1>TCP Chat</h1>
+        <p class="tagline">A public chat room running on a socket server I built from scratch.</p>
+      </div>
+    </div>
+
+    <form id="join-form" autocomplete="off" novalidate>
+      <label for="username">Pick a username</label>
+      <div class="join-row">
+        <input id="username" name="username" maxlength="20" placeholder="e.g. nas_dev"
+               pattern="[A-Za-z0-9_]{2,20}" spellcheck="false" autocapitalize="off" required>
+        <button type="submit" id="join-btn">Join room</button>
+      </div>
+      <p class="hint">2–20 letters, numbers or underscores.</p>
+      <p id="join-error" class="error" role="alert" hidden></p>
+    </form>
+
+    <div class="status-strip" id="server-status">
+      <span class="dot"></span><span class="status-text">Checking server…</span>
+    </div>
+
+    <details class="terminal-box">
+      <summary>Prefer the terminal?</summary>
+      <p>The same room is open to the command-line client over plain TCP on port 5000.</p>
+      <pre><code id="terminal-cmd">python client.py --host this-site --username you</code></pre>
+      <p class="links">
+        <a id="download-link" href="https://github.com/SheisAddiee/tcp-chat/releases/latest" target="_blank" rel="noopener">Download for Windows</a>
+        <span aria-hidden="true">·</span>
+        <a id="source-link" href="https://github.com/SheisAddiee/tcp-chat" target="_blank" rel="noopener">Source on GitHub</a>
+      </p>
+    </details>
+
+    <p class="fine-print">
+      This room is public and not moderated around the clock. Messages are not saved to disk; the
+      last 50 public messages stay in memory until the server restarts. Private messages are never kept.
+      Please don't share passwords or personal details.
+    </p>
+  </section>
+</main>
+
+<!-- ============================== chat screen ============================== -->
+<div id="chat-view" class="chat" hidden>
+  <header class="topbar">
+    <button class="icon-btn people-toggle" id="people-toggle" aria-label="Show people online" aria-expanded="false">
+      <svg viewBox="0 0 24 24"><circle cx="9" cy="8" r="3.2"/><path d="M3 19c.6-3.2 3-5 6-5s5.4 1.8 6 5"/><circle cx="17" cy="9" r="2.4"/><path d="M16 14.2c2.5.2 4.3 1.8 4.8 4.3"/></svg>
+      <span class="badge" id="people-count-badge">0</span>
+    </button>
+    <div class="room">
+      <h2># general</h2>
+      <p class="room-meta"><span id="online-count">0 online</span><span class="sep">·</span><span id="me-label"></span></p>
+    </div>
+    <div class="conn" id="conn" title="Round trip: browser → gateway → TCP server → back">
+      <span class="dot"></span><span id="conn-text">connecting</span>
+    </div>
+    <button class="text-btn" id="leave-btn">Leave</button>
+  </header>
+
+  <aside class="people" id="people" aria-label="People online">
+    <h3>Online <span id="people-count">0</span></h3>
+    <ul id="people-list"></ul>
+    <p class="people-hint">Tap a name to send a private message.</p>
+  </aside>
+  <div class="scrim" id="scrim" hidden></div>
+
+  <section class="messages" id="messages" aria-live="polite" aria-label="Messages">
+    <div class="empty" id="empty">No messages yet. Say hello 👋</div>
+  </section>
+
+  <button class="jump" id="jump" hidden>New messages ↓</button>
+
+  <footer class="composer">
+    <div class="dm-chip" id="dm-chip" hidden>
+      <span>Private to <strong id="dm-target"></strong></span>
+      <button type="button" id="dm-cancel" aria-label="Cancel private message">×</button>
+    </div>
+    <form id="send-form">
+      <textarea id="input" rows="1" maxlength="2000" placeholder="Message #general" aria-label="Message"></textarea>
+      <button type="submit" id="send-btn" aria-label="Send">
+        <svg viewBox="0 0 24 24"><path d="M4 12l16-8-6 16-2.5-6.5z"/></svg>
+      </button>
+    </form>
+    <p class="composer-hint"><span>Enter to send · Shift+Enter for a new line · /help for commands</span><span id="counter"></span></p>
+  </footer>
+</div>
+
+<div class="toast" id="toast" role="status" hidden></div>
+</body>
+</html>

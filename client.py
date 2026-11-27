@@ -25,6 +25,24 @@ from protocol import FrameReader, ProtocolError, encode
 
 PING_INTERVAL = 20  # seconds; keeps the server's idle timer from expiring
 
+# The release build (GitHub Actions) writes _build_defaults.py with the public
+# server address, so people who download the .exe can just double-click it.
+try:
+    from _build_defaults import DEFAULT_HOST  # type: ignore
+except ImportError:
+    DEFAULT_HOST = "127.0.0.1"
+
+FROZEN = getattr(sys, "frozen", False)  # True when running as the packaged .exe
+
+
+def pause_before_exit() -> None:
+    """A double-clicked .exe closes its window at once; give people time to read."""
+    if FROZEN:
+        try:
+            input("\nPress Enter to close...")
+        except (EOFError, KeyboardInterrupt):
+            pass
+
 
 class ChatClient:
     def __init__(self, host: str, port: int, username: str):
@@ -59,6 +77,12 @@ class ChatClient:
             print(f"Join refused: {reply.get('text')}")
             return False
         print(f"Joined as {reply['username']}. Online: {', '.join(reply['users'])}")
+        history = reply.get("history") or []
+        if history:
+            print(f"--- last {len(history)} messages ---")
+            for old in history:
+                self.show(old)
+            print("---")
         print("Type /help for commands.\n")
         return True
 
@@ -86,6 +110,9 @@ class ChatClient:
                 if not self.stopped.is_set():
                     print("\n! Disconnected from server.")
                     self.stopped.set()
+                    if FROZEN:
+                        print("Close this window and open the app again to reconnect.")
+                        threading.Event().wait(30)
                     os._exit(1)   # input() is blocking the main thread; exit the process
                 return
             self.show(msg)
@@ -126,6 +153,7 @@ class ChatClient:
 
     def run(self) -> None:
         if not self.connect():
+            pause_before_exit()
             sys.exit(1)
         threading.Thread(target=self.receive_loop, daemon=True).start()
         threading.Thread(target=self.ping_loop, daemon=True).start()
@@ -171,12 +199,19 @@ class ChatClient:
 
 def main() -> None:
     parser = argparse.ArgumentParser(description="TCP chat client")
-    parser.add_argument("--host", default=os.getenv("CHAT_HOST", "127.0.0.1"))
+    parser.add_argument("--host", default=os.getenv("CHAT_HOST"))
     parser.add_argument("--port", type=int, default=int(os.getenv("CHAT_PORT", "5000")))
     parser.add_argument("--username", "-u")
     args = parser.parse_args()
-    username = args.username or input("Username: ").strip()
-    ChatClient(args.host, args.port, username).run()
+    host = args.host
+    if not host:
+        if FROZEN or DEFAULT_HOST != "127.0.0.1":
+            entered = input(f"Server [{DEFAULT_HOST}]: ").strip()
+            host = entered or DEFAULT_HOST
+        else:
+            host = DEFAULT_HOST
+    username = args.username or input("Username (2-20 letters, digits or _): ").strip()
+    ChatClient(host, args.port, username).run()
 
 
 if __name__ == "__main__":

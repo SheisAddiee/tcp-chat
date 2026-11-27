@@ -1,0 +1,75 @@
+name: release
+
+# Push a tag like v1.0.0 to build the Windows client and publish a GitHub release:
+#   git tag v1.0.0
+#   git push origin v1.0.0
+# Set the repository variable CHAT_PUBLIC_HOST (Settings > Secrets and variables >
+# Actions > Variables) to your domain, e.g. mychat.duckdns.org, so the .exe
+# connects there by default.
+
+on:
+  push:
+    tags: ["v*"]
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  windows-client:
+    runs-on: windows-latest
+    env:
+      CHAT_PUBLIC_HOST: ${{ vars.CHAT_PUBLIC_HOST }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - name: Bake in the public server address
+        shell: python
+        run: |
+          import os, re
+          host = os.environ.get("CHAT_PUBLIC_HOST", "").strip() or "127.0.0.1"
+          if not re.fullmatch(r"[A-Za-z0-9.-]{1,253}", host):
+              raise SystemExit(f"CHAT_PUBLIC_HOST looks wrong: {host!r}")
+          with open("_build_defaults.py", "w") as fh:
+              fh.write(f"DEFAULT_HOST = {host!r}\n")
+          print("Default server:", host)
+      - name: Build tcp-chat.exe
+        run: |
+          pip install pyinstaller
+          pyinstaller --onefile --console --name tcp-chat --hidden-import _build_defaults client.py
+      - name: Smoke test
+        shell: pwsh
+        run: |
+          $out = "" | ./dist/tcp-chat.exe --host 127.0.0.1 --port 9 --username ci_test 2>&1
+          $out
+          if (-not ($out -match "Could not connect")) { throw "unexpected output" }
+          $global:LASTEXITCODE = 0   # the client exits 1 on purpose here
+      - name: Package Python client too
+        shell: pwsh
+        run: Compress-Archive -Path client.py, protocol.py, _build_defaults.py -DestinationPath dist/tcp-chat-python-client.zip
+      - name: Publish release
+        if: startsWith(github.ref, 'refs/tags/')
+        uses: softprops/action-gh-release@v2
+        with:
+          files: |
+            dist/tcp-chat.exe
+            dist/tcp-chat-python-client.zip
+          body: |
+            **Join in your browser:** https://${{ vars.CHAT_PUBLIC_HOST }}
+
+            **Windows:** download `tcp-chat.exe` and double-click it. Windows may show
+            "Windows protected your PC" because the file is not code-signed: click
+            **More info** then **Run anyway**.
+
+            **Mac / Linux / Windows with Python 3.10+:** download `tcp-chat-python-client.zip`, unzip, then run
+            `python client.py --username yourname`.
+
+            Terminal clients use plain TCP on port 5000 (not encrypted). Use the browser
+            version if you'd rather your messages travel over HTTPS.
+      - name: Keep build as an artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: tcp-chat-windows
+          path: dist/

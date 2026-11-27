@@ -1,0 +1,21 @@
+[Unit]
+Description=TCP chat web gateway (WebSocket -> TCP bridge)
+After=network-online.target chat-server.service
+Wants=network-online.target chat-server.service
+
+[Service]
+Type=simple
+User=chat
+WorkingDirectory=/opt/tcp-chat
+EnvironmentFile=-/opt/tcp-chat/.env
+ExecStart=/opt/tcp-chat/venv/bin/python -u /opt/tcp-chat/web/gateway.py
+Restart=on-failure
+RestartSec=3
+NoNewPrivileges=true
+ProtectSystem=strict
+ProtectHome=true
+ReadWritePaths=/opt/tcp-chat
+PrivateTmp=true
+
+[Install]
+WantedBy=multi-user.target

@@ -40,6 +40,16 @@ JOIN_TIMEOUT = 10          # seconds a new connection has to send "join"
 IDLE_TIMEOUT = 60          # drop clients silent for this long (clients ping every 20s)
 OUTBOUND_QUEUE_SIZE = 200  # if a client falls this far behind, drop it
 RATE_LIMIT = (20, 10.0)    # max 20 messages per 10 seconds per client
+MAX_PER_IP = int(os.getenv("CHAT_MAX_PER_IP", "5"))      # direct TCP connections per address
+HISTORY_SIZE = int(os.getenv("CHAT_HISTORY_SIZE", "50"))  # recent public messages kept in memory
+# The web gateway connects from loopback on behalf of every browser user and
+# applies its own per-IP limit, so loopback is not counted here.
+TRUSTED_LOCAL = {"127.0.0.1", "::1"}
+
+
+def blocked_ips() -> set:
+    """Addresses listed in CHAT_BLOCKED_IPS (comma-separated) are refused."""
+    return {ip.strip() for ip in os.getenv("CHAT_BLOCKED_IPS", "").split(",") if ip.strip()}
 
 log = logging.getLogger("chat-server")
 
@@ -160,6 +170,9 @@ class ChatServer:
         self.stopping = threading.Event()
         self.listener: Optional[socket.socket] = None
         self.connection_count = 0
+        self.per_ip: Dict[str, int] = {}                  # open connections per address
+        self.history: deque = deque(maxlen=HISTORY_SIZE)  # recent public messages (RAM only)
+        self.blocked = blocked_ips()
 
     # ---- lifecycle ----
 
@@ -190,6 +203,16 @@ class ChatServer:
             except OSError:
                 break
             self.connection_count += 1
+            if not self._claim_ip(addr[0]):
+                log.warning("Refused %s:%d - too many connections from this address", *addr)
+                try:
+                    sock.sendall(encode({"type": "error", "code": "too_many_connections",
+                                         "text": "Too many connections from your address"}))
+                    sock.shutdown(socket.SHUT_RDWR)
+                except OSError:
+                    pass
+                sock.close()
+                continue
             log.info("TCP connection accepted from %s:%d", *addr)
             threading.Thread(target=self._handle, args=(sock, addr), daemon=True).start()
         log.info("Accept loop stopped")
@@ -208,6 +231,29 @@ class ChatServer:
             c.writer.join(timeout=2)
         if self.listener:
             self.listener.close()
+
+    # ---- per-address connection limit ----
+
+    def _claim_ip(self, ip: str) -> bool:
+        if ip in TRUSTED_LOCAL:
+            return True
+        if ip in self.blocked:
+            return False
+        with self.lock:
+            if self.per_ip.get(ip, 0) >= MAX_PER_IP:
+                return False
+            self.per_ip[ip] = self.per_ip.get(ip, 0) + 1
+            return True
+
+    def _release_ip(self, ip: str) -> None:
+        if ip in TRUSTED_LOCAL:
+            return
+        with self.lock:
+            left = self.per_ip.get(ip, 0) - 1
+            if left > 0:
+                self.per_ip[ip] = left
+            else:
+                self.per_ip.pop(ip, None)
 
     # ---- per-client handling ----
 
@@ -246,6 +292,7 @@ class ChatServer:
             reason = f"socket error ({exc.__class__.__name__})"
         finally:
             self._remove(client, reason)
+            self._release_ip(addr[0])
 
     def _join(self, client: ClientConnection) -> Optional[FrameReader]:
         """
@@ -282,9 +329,11 @@ class ChatServer:
             client.username = username
             self.clients[username.lower()] = client
             users = sorted(c.username for c in self.clients.values())
+            history = list(self.history)
 
         log.info("%s joined (%d online)", client.label, len(users))
-        client.send({"type": "join_ok", "username": username, "users": users, "ts": now_iso()})
+        client.send({"type": "join_ok", "username": username, "users": users,
+                     "history": history, "ts": now_iso()})
         self._broadcast({"type": "system", "event": "join", "username": username,
                          "text": f"{username} joined the chat", "ts": now_iso()},
                         exclude=client)
@@ -317,7 +366,10 @@ class ChatServer:
             return
 
         if kind == "message":
-            self._broadcast({"type": "message", "from": client.username, "text": text, "ts": now_iso()})
+            out = {"type": "message", "from": client.username, "text": text, "ts": now_iso()}
+            with self.lock:
+                self.history.append(out)   # private messages are never kept
+            self._broadcast(out)
             return
 
         target_name = msg.get("to")

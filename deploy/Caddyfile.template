@@ -1,0 +1,12 @@
+# Written to /etc/caddy/Caddyfile by deploy/publish_web.sh.
+# Caddy gets and renews a free Let's Encrypt certificate for the domain
+# automatically (needs ports 80 and 443 open), redirects HTTP to HTTPS, and
+# forwards everything (including the /ws WebSocket upgrade) to the gateway.
+__DOMAIN__ {
+	encode zstd gzip
+	reverse_proxy 127.0.0.1:8080
+	header {
+		Strict-Transport-Security "max-age=31536000"
+		-Server
+	}
+}

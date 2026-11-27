@@ -1,0 +1,6 @@
+[Unit]
+Description=Update DuckDNS with this VM's public IP
+
+[Service]
+Type=oneshot
+ExecStart=/opt/tcp-chat/deploy/duckdns-update.sh
