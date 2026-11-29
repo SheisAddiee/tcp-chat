@@ -65,7 +65,7 @@ class ChatClient:
         print(f"Connected: local {local[0]}:{local[1]} -> server {self.host}:{self.port}")
 
         self.reader = FrameReader(self.sock)
-        self.send({"type": "join", "username": self.username})
+        self.send({"type": "join", "username": self.username, "client": "terminal"})
         try:
             reply = self.reader.read()
         except (OSError, ProtocolError):
@@ -130,17 +130,39 @@ class ChatClient:
         except (KeyError, ValueError):
             return datetime.now().strftime("%H:%M")
 
+    def _body(self, msg: dict) -> str:
+        """Message text plus a readable note for replies and attachments."""
+        parts = []
+        quote = msg.get("reply_to")
+        if quote:
+            parts.append(f"(replying to {quote.get('from')}: \"{quote.get('text', '')[:40]}\") ")
+        att = msg.get("attachment")
+        if att:
+            label = {"voice": "voice note", "image": "image", "gif": "GIF"}.get(att.get("kind"), "file")
+            if att.get("duration"):
+                secs = int(att["duration"])
+                label += f" {secs // 60}:{secs % 60:02d}"
+            url = att.get("url", "")
+            if url.startswith("/"):
+                url = f"https://{self.host}{url}"   # the browser site serves the file
+            parts.append(f"[{label}] {url} ")
+        parts.append(msg.get("text", ""))
+        return "".join(parts).strip()
+
     def show(self, msg: dict) -> None:
         t = self._time(msg)
         kind = msg["type"]
         if kind == "message":
             who = "you" if msg["from"] == self.username else msg["from"]
-            print(f"[{t}] {who}: {msg['text']}")
+            print(f"[{t}] {who}: {self._body(msg)}")
         elif kind == "private":
             if msg["from"] == self.username:
-                print(f"[{t}] (private to {msg['to']}) you: {msg['text']}")
+                print(f"[{t}] (private to {msg['to']}) you: {self._body(msg)}")
             else:
-                print(f"[{t}] (private) {msg['from']}: {msg['text']}")
+                print(f"[{t}] (private) {msg['from']}: {self._body(msg)}")
+        elif kind == "reaction":
+            if msg.get("by") != self.username and msg.get("emoji") and msg["by"] in msg.get("users", []):
+                print(f"[{t}] * {msg['by']} reacted {msg['emoji']}")
         elif kind == "system":
             print(f"[{t}] * {msg.get('text')}")
         elif kind == "user_list":

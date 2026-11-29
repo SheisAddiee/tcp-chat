@@ -17,6 +17,7 @@ Run:  python server.py            (host/port from .env or environment)
 from __future__ import annotations
 
 import argparse
+import copy
 import logging
 import os
 import queue
@@ -25,7 +26,7 @@ import signal
 import socket
 import threading
 import time
-from collections import deque
+from collections import Counter, deque
 from datetime import datetime, timezone
 from typing import Dict, Optional
 
@@ -45,6 +46,17 @@ HISTORY_SIZE = int(os.getenv("CHAT_HISTORY_SIZE", "50"))  # recent public messag
 # The web gateway connects from loopback on behalf of every browser user and
 # applies its own per-IP limit, so loopback is not counted here.
 TRUSTED_LOCAL = {"127.0.0.1", "::1"}
+
+
+REACTIONS = ("👍", "❤️", "😂", "😮", "🎉", "👀")   # allowed emoji reactions
+TYPING_THROTTLE = 1.5      # forward at most one "typing" notice per client per 1.5 s
+CLIENT_KINDS = {"web", "terminal"}
+# Attachments are never sent through this server: the web gateway stores the
+# file and the chat message only carries a link to it (like a real chat app's
+# media CDN). Only these link shapes are accepted.
+MEDIA_URL_RE = re.compile(r"^/media/[a-f0-9]{32}\.(webm|ogg|m4a|mp4|gif|png|jpg|webp)$")
+GIPHY_URL_RE = re.compile(r"^https://media[0-9]?\.giphy\.com/media/[A-Za-z0-9/._-]{1,200}\.(gif|webp)(\?[A-Za-z0-9=&._-]{0,200})?$")
+ATTACHMENT_KINDS = {"voice", "image", "gif"}
 
 
 def blocked_ips() -> set:
@@ -82,15 +94,84 @@ def enable_keepalive(sock: socket.socket) -> None:
             sock.setsockopt(socket.IPPROTO_TCP, getattr(socket, name), value)
 
 
+# -------------------------------------------------------------- statistics ---
+
+class Stats:
+    """Counters for the live /stats dashboard. Kept in memory only."""
+
+    def __init__(self):
+        self.lock = threading.Lock()
+        self.started = time.time()
+        self.connections = 0
+        self.public = 0
+        self.private = 0
+        self.reactions = 0
+        self.attachments = Counter()   # voice / image / gif
+        self.bytes_in = 0
+        self.bytes_out = 0
+        self.peak_online = 0
+        self.per_minute: deque = deque(maxlen=60)   # [minute number, messages]
+        self.events: deque = deque(maxlen=25)       # recent join/leave events
+
+    def add_in(self, n: int) -> None:
+        with self.lock:
+            self.bytes_in += n
+
+    def add_out(self, n: int) -> None:
+        with self.lock:
+            self.bytes_out += n
+
+    def count_message(self, private: bool) -> None:
+        minute = int(time.time() // 60)
+        with self.lock:
+            if private:
+                self.private += 1
+            else:
+                self.public += 1
+            if self.per_minute and self.per_minute[-1][0] == minute:
+                self.per_minute[-1][1] += 1
+            else:
+                self.per_minute.append([minute, 1])
+
+    def event(self, kind: str, username: str, client: str, reason: str = "") -> None:
+        with self.lock:
+            self.events.append({"ts": now_iso(), "event": kind, "username": username,
+                                "client": client, "reason": reason})
+
+    def snapshot(self) -> dict:
+        now_minute = int(time.time() // 60)
+        with self.lock:
+            counts = {m: c for m, c in self.per_minute}
+            return {
+                "uptime_seconds": int(time.time() - self.started),
+                "started": datetime.fromtimestamp(self.started, timezone.utc).isoformat(timespec="seconds"),
+                "connections_total": self.connections,
+                "messages_public": self.public,
+                "messages_private": self.private,
+                "reactions": self.reactions,
+                "attachments": {k: self.attachments.get(k, 0) for k in ("voice", "image", "gif")},
+                "bytes_in": self.bytes_in,
+                "bytes_out": self.bytes_out,
+                "peak_online": self.peak_online,
+                # oldest first, one number per minute for the last hour
+                "messages_per_minute": [counts.get(now_minute - i, 0) for i in range(59, -1, -1)],
+                "events": list(self.events),
+            }
+
+
 # ------------------------------------------------------------------ client ---
 
 class ClientConnection:
     """One connected TCP client: its socket, identity and outbound queue."""
 
-    def __init__(self, sock: socket.socket, addr: tuple):
+    def __init__(self, sock: socket.socket, addr: tuple, stats: Optional[Stats] = None):
         self.sock = sock
         self.addr = addr                       # (ip, port) of the client
         self.username: Optional[str] = None
+        self.kind = "other"                    # "web", "terminal" or "other" (from the join message)
+        self.stats = stats
+        self.last_typing = 0.0
+        self.probe = False                     # a stats request, not a chat user
         self.outbox: "queue.Queue[Optional[bytes]]" = queue.Queue(OUTBOUND_QUEUE_SIZE)
         self.closed = threading.Event()
         self.recent = deque()                  # timestamps for rate limiting
@@ -107,7 +188,14 @@ class ClientConnection:
         if self.closed.is_set():
             return False
         try:
-            self.outbox.put_nowait(encode(message))
+            data = encode(message)
+        except ProtocolError:
+            log.error("Not sending an oversized %s frame to %s", message.get("type"), self.label)
+            return False
+        try:
+            self.outbox.put_nowait(data)
+            if self.stats:
+                self.stats.add_out(len(data))
             return True
         except queue.Full:
             log.warning("%s is too slow (queue full), disconnecting", self.label)
@@ -173,6 +261,8 @@ class ChatServer:
         self.per_ip: Dict[str, int] = {}                  # open connections per address
         self.history: deque = deque(maxlen=HISTORY_SIZE)  # recent public messages (RAM only)
         self.blocked = blocked_ips()
+        self.stats = Stats()
+        self.next_mid = 1                                  # id for each public message (reactions)
 
     # ---- lifecycle ----
 
@@ -213,7 +303,10 @@ class ChatServer:
                     pass
                 sock.close()
                 continue
-            log.info("TCP connection accepted from %s:%d", *addr)
+            # Loopback connections are the web gateway (one per browser tab) or
+            # stats requests; their joins are still logged at INFO.
+            log.log(logging.DEBUG if addr[0] in TRUSTED_LOCAL else logging.INFO,
+                    "TCP connection accepted from %s:%d", *addr)
             threading.Thread(target=self._handle, args=(sock, addr), daemon=True).start()
         log.info("Accept loop stopped")
 
@@ -259,7 +352,7 @@ class ChatServer:
 
     def _handle(self, sock: socket.socket, addr: tuple) -> None:
         enable_keepalive(sock)
-        client = ClientConnection(sock, addr)
+        client = ClientConnection(sock, addr, self.stats)
         reason = "disconnected"
         try:
             reader = self._join(client)
@@ -301,7 +394,7 @@ class ChatServer:
         bytes that arrived right after the join), or None if rejected.
         """
         client.sock.settimeout(JOIN_TIMEOUT)
-        reader = FrameReader(client.sock)
+        reader = FrameReader(client.sock, on_bytes=self.stats.add_in)
         try:
             msg = reader.read()
         except (ProtocolError, FrameTooLarge, OSError):
@@ -313,6 +406,12 @@ class ChatServer:
             client.close()
             return None
 
+        if msg and msg.get("type") == "stats":
+            # One-shot statistics request (used by the web gateway's /stats page).
+            client.probe = True
+            client.send({"type": "stats", **self.snapshot()})
+            client.close()
+            return None
         if not msg or msg.get("type") != "join":
             return reject("join_required", "First message must be a join")
         username = msg.get("username")
@@ -327,14 +426,28 @@ class ChatServer:
             if username.lower() in self.clients:
                 return reject("username_taken", f"Username '{username}' is already in use")
             client.username = username
+            client.kind = msg.get("client") if msg.get("client") in CLIENT_KINDS else "other"
             self.clients[username.lower()] = client
             users = sorted(c.username for c in self.clients.values())
-            history = list(self.history)
+            kinds = {c.username: c.kind for c in self.clients.values()}
+            history = copy.deepcopy(list(self.history))   # reactions may change while we send
+            self.stats.connections += 1
+            self.stats.peak_online = max(self.stats.peak_online, len(users))
 
-        log.info("%s joined (%d online)", client.label, len(users))
-        client.send({"type": "join_ok", "username": username, "users": users,
-                     "history": history, "ts": now_iso()})
-        self._broadcast({"type": "system", "event": "join", "username": username,
+        log.info("%s joined from %s client (%d online)", client.label, client.kind, len(users))
+        self.stats.event("join", username, client.kind)
+        reply = {"type": "join_ok", "username": username, "users": users, "kinds": kinds,
+                 "history": history, "ts": now_iso()}
+        # One frame may not exceed MAX_FRAME_BYTES, so long histories are
+        # trimmed from the oldest end until the welcome message fits.
+        while reply["history"]:
+            try:
+                encode(reply)
+                break
+            except ProtocolError:
+                reply["history"] = reply["history"][max(1, len(reply["history"]) // 5):]
+        client.send(reply)
+        self._broadcast({"type": "system", "event": "join", "username": username, "client": client.kind,
                          "text": f"{username} joined the chat", "ts": now_iso()},
                         exclude=client)
         return reader
@@ -350,12 +463,22 @@ class ChatServer:
                 users = sorted(c.username for c in self.clients.values())
             client.send({"type": "user_list", "users": users})
             return
+        if kind == "typing":
+            self._typing(client, msg)
+            return
+        if kind == "react":
+            self._react(client, msg)
+            return
         if kind not in ("message", "private"):
             client.send({"type": "error", "code": "unknown_type", "text": f"Unknown type '{kind}'"})
             return
 
-        text = msg.get("text")
-        if not isinstance(text, str) or not text.strip():
+        text = msg.get("text", "")
+        attachment = self._clean_attachment(msg.get("attachment"))
+        if attachment == "invalid":
+            client.send({"type": "error", "code": "bad_attachment", "text": "That attachment isn't allowed"})
+            return
+        if not isinstance(text, str) or (not text.strip() and not attachment):
             client.send({"type": "error", "code": "empty", "text": "Message text is empty"})
             return
         if len(text) > MAX_TEXT_CHARS:
@@ -365,11 +488,32 @@ class ChatServer:
             client.send({"type": "error", "code": "rate_limited", "text": "Slow down"})
             return
 
+        # Optional client message id: echoed back so the sender can match its
+        # own message and show delivery ticks.
+        cid = msg.get("cid")
+        cid = cid if isinstance(cid, str) and 0 < len(cid) <= 40 else None
+
+        extras = {}
+        if attachment:
+            extras["attachment"] = attachment
+            with self.stats.lock:
+                self.stats.attachments[attachment["kind"]] += 1
+
         if kind == "message":
-            out = {"type": "message", "from": client.username, "text": text, "ts": now_iso()}
+            out = {"type": "message", "from": client.username, "text": text, "ts": now_iso(), **extras}
             with self.lock:
+                quoted = self._quote(msg.get("reply_to"))
+                if quoted:
+                    out["reply_to"] = quoted
+                out["mid"] = self.next_mid
+                self.next_mid += 1
                 self.history.append(out)   # private messages are never kept
-            self._broadcast(out)
+            if cid:
+                out = dict(out, cid=cid)
+            self.stats.count_message(private=False)
+            delivered = self._broadcast(dict(out))
+            if cid:
+                client.send({"type": "ack", "cid": cid, "mid": out["mid"], "delivered_to": delivered - 1})
             return
 
         target_name = msg.get("to")
@@ -378,16 +522,117 @@ class ChatServer:
         if target is None:
             client.send({"type": "error", "code": "no_such_user", "text": f"No user '{target_name}' online"})
             return
-        out = {"type": "private", "from": client.username, "to": target.username, "text": text, "ts": now_iso()}
-        target.send(out)
+        out = {"type": "private", "from": client.username, "to": target.username,
+               "text": text, "ts": now_iso(), **extras}
+        if cid:
+            out["cid"] = cid
+        self.stats.count_message(private=True)
+        ok = target.send(out)
         if target is not client:
             client.send(out)  # echo so the sender sees it was delivered to the server
+        if cid:
+            client.send({"type": "ack", "cid": cid, "delivered_to": 1 if ok else 0})
 
-    def _broadcast(self, message: dict, exclude: Optional[ClientConnection] = None) -> None:
+    @staticmethod
+    def _clean_attachment(raw):
+        """None if there is no attachment, 'invalid' if it's bad, else a safe copy."""
+        if raw is None:
+            return None
+        if not isinstance(raw, dict) or raw.get("kind") not in ATTACHMENT_KINDS:
+            return "invalid"
+        url = raw.get("url")
+        if not isinstance(url, str) or not (MEDIA_URL_RE.match(url) or
+                                            (raw["kind"] == "gif" and GIPHY_URL_RE.match(url))):
+            return "invalid"
+        clean = {"kind": raw["kind"], "url": url}
+        for key, top in (("duration", 300), ("w", 10000), ("h", 10000)):
+            value = raw.get(key)
+            if isinstance(value, (int, float)) and 0 < value <= top:
+                clean[key] = round(float(value), 1) if key == "duration" else int(value)
+        peaks = raw.get("peaks")   # voice-note waveform: up to 48 values 0-100
+        if (isinstance(peaks, list) and 0 < len(peaks) <= 48
+                and all(isinstance(v, int) and 0 <= v <= 100 for v in peaks)):
+            clean["peaks"] = peaks
+        return clean
+
+    def _quote(self, mid) -> Optional[dict]:
+        """Short copy of a recent public message being replied to. Caller holds the lock."""
+        if not isinstance(mid, int):
+            return None
+        for m in self.history:
+            if m.get("mid") == mid:
+                quote = {"mid": mid, "from": m["from"], "text": m["text"][:140]}
+                if m.get("attachment"):
+                    quote["kind"] = m["attachment"]["kind"]
+                return quote
+        return None
+
+    def _typing(self, client: ClientConnection, msg: dict) -> None:
+        """Tell others that someone is typing. Throttled; not counted as a message."""
+        t = time.monotonic()
+        if t - client.last_typing < TYPING_THROTTLE:
+            return
+        client.last_typing = t
+        out = {"type": "typing", "from": client.username}
+        to = msg.get("to")
+        if to:
+            with self.lock:
+                target = self.clients.get(str(to).lower())
+            if target is not None and target is not client:
+                target.send(dict(out, private=True))
+            return
+        self._broadcast(out, exclude=client)
+
+    def _react(self, client: ClientConnection, msg: dict) -> None:
+        """Toggle an emoji reaction on a recent public message."""
+        mid, emoji = msg.get("mid"), msg.get("emoji")
+        if emoji not in REACTIONS:
+            client.send({"type": "error", "code": "bad_reaction", "text": "That reaction isn't allowed"})
+            return
+        if client.rate_limited():
+            client.send({"type": "error", "code": "rate_limited", "text": "Slow down"})
+            return
+        with self.lock:
+            entry = next((m for m in self.history if m.get("mid") == mid), None)
+            if entry is None:
+                users = None
+            else:
+                reactions = entry.setdefault("reactions", {})
+                users = reactions.setdefault(emoji, [])
+                if client.username in users:
+                    users.remove(client.username)
+                else:
+                    users.append(client.username)
+                users = list(users)
+                if not users:
+                    del reactions[emoji]
+        if users is None:
+            client.send({"type": "error", "code": "not_found",
+                         "text": "You can only react to recent public messages"})
+            return
+        with self.stats.lock:
+            self.stats.reactions += 1
+        self._broadcast({"type": "reaction", "mid": mid, "emoji": emoji,
+                         "users": users, "by": client.username})
+
+    def snapshot(self) -> dict:
+        """Live numbers for the stats dashboard (no IP addresses)."""
+        with self.lock:
+            clients = list(self.clients.values())
+            history = len(self.history)
+        kinds = Counter(c.kind for c in clients)
+        snap = self.stats.snapshot()
+        snap.update(online=len(clients), max_clients=MAX_CLIENTS, history_kept=history,
+                    clients={"web": kinds.get("web", 0), "terminal": kinds.get("terminal", 0),
+                             "other": kinds.get("other", 0)},
+                    server_time=now_iso())
+        return snap
+
+    def _broadcast(self, message: dict, exclude: Optional[ClientConnection] = None) -> int:
+        """Queue a message for every client. Returns how many accepted it."""
         with self.lock:
             targets = [c for c in self.clients.values() if c is not exclude]
-        for c in targets:      # send outside the lock: queues never block
-            c.send(message)
+        return sum(1 for c in targets if c.send(message))   # outside the lock: queues never block
 
     def _remove(self, client: ClientConnection, reason: str) -> None:
         removed = False
@@ -397,7 +642,11 @@ class ChatServer:
                     del self.clients[client.username.lower()]
                     removed = True
         client.close()
-        log.info("%s %s", client.label, reason)
+        if client.probe:
+            return
+        log.log(logging.INFO if client.username else logging.DEBUG, "%s %s", client.label, reason)
+        if removed:
+            self.stats.event("leave", client.username, client.kind, reason)
         if removed and not self.stopping.is_set():
             text = (f"{client.username} left the chat" if reason == "left"
                     else f"{client.username} disconnected ({reason})")

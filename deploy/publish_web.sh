@@ -59,6 +59,7 @@ cp web/static/* "$APP_DIR/web/static/"
 cp deploy/duckdns-update.sh "$APP_DIR/deploy/"
 chmod 755 "$APP_DIR/deploy/duckdns-update.sh"
 [ -f "$APP_DIR/.env" ] || cp .env.example "$APP_DIR/.env"
+mkdir -p "$APP_DIR/media"
 
 # Only allow the chat page on our own domain to open the WebSocket.
 if grep -q '^WEB_ALLOWED_ORIGINS=' "$APP_DIR/.env"; then

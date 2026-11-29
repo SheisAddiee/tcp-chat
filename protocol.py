@@ -15,7 +15,7 @@ from __future__ import annotations
 
 import json
 import socket
-from typing import Optional
+from typing import Callable, Optional
 
 ENCODING = "utf-8"
 DELIMITER = b"\n"
@@ -80,9 +80,10 @@ class FrameReader:
     stays in the buffer for the next call.
     """
 
-    def __init__(self, sock: socket.socket):
+    def __init__(self, sock: socket.socket, on_bytes: Optional[Callable[[int], None]] = None):
         self.sock = sock
         self.buffer = bytearray()
+        self.on_bytes = on_bytes   # optional counter hook (server statistics)
 
     def read(self) -> Optional[dict]:
         """
@@ -109,6 +110,8 @@ class FrameReader:
                 # recv() returning b"" means the peer sent FIN:
                 # an orderly TCP close. No more data will arrive.
                 return None
+            if self.on_bytes:
+                self.on_bytes(len(chunk))
             self.buffer.extend(chunk)
 
 

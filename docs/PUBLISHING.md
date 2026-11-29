@@ -145,6 +145,32 @@ normal for student projects.
 
 For the next release, bump the number: `v1.0.1`, `v1.1.0`, and so on.
 
+## 6b. Voice notes, images and GIFs
+
+These work as soon as you deploy, with no extra setup:
+
+- **Voice notes:** tap the mic, speak, tap send (up to 2 minutes). Browsers only allow the
+  microphone on HTTPS pages, so this works on your DuckDNS address but not on a plain `http://` IP.
+- **Images and GIFs:** use the picture button, paste an image, or drag one onto the chat. Big
+  photos are shrunk in the browser to 1600 px before upload.
+- Files go to `/opt/tcp-chat/media` and are deleted after 7 days (or sooner if the folder passes
+  500 MB). These limits can be changed in `/opt/tcp-chat/.env`.
+
+**Optional GIF search.** Google shut down the Tenor GIF API on 30 June 2026, so the search box uses
+Giphy, which needs a free API key:
+
+1. Sign up at <https://developers.giphy.com>, create an app, and copy its API key.
+2. On the VM: `sudo nano /opt/tcp-chat/.env` and add the line `GIPHY_API_KEY=your-key`.
+3. `sudo systemctl restart chat-gateway`. A **GIF** button appears in the chat.
+
+The key stays on the server. Browsers ask the gateway, and the gateway asks Giphy, so the key is
+never sent to anyone's browser and never goes into GitHub.
+
+**Removing a file someone posted:** each picture's address ends in its file name, e.g.
+`/media/3f2a….png`. Run `sudo rm /opt/tcp-chat/media/3f2a….png` and it shows as "expired" for
+everyone. To turn picture uploads off completely, set `WEB_UPLOADS=voice` in `.env` and restart
+`chat-gateway`.
+
 ## 7. Keeping it free and online
 
 - **Upgrade the Azure account to pay-as-you-go before the 30-day trial ends.** Microsoft's terms say
@@ -168,6 +194,8 @@ For the next release, bump the number: `v1.0.1`, `v1.1.0`, and so on.
 | Restart everything | `sudo systemctl restart chat-server chat-gateway` |
 | Block an abusive IP | `sudo nano /opt/tcp-chat/.env` → `CHAT_BLOCKED_IPS=1.2.3.4,5.6.7.8` → restart both services |
 | Health check | `curl https://tcpchat-ade.duckdns.org/healthz` → `ok` |
+| Live numbers | open `https://tcpchat-ade.duckdns.org/stats` |
+| Media folder size | `du -sh /opt/tcp-chat/media` |
 | Deploy an update | `cd ~/tcp-chat && git pull && sudo bash deploy/publish_web.sh tcpchat-ade.duckdns.org` |
 
 Restarting `chat-server` clears the in-memory history and disconnects everyone. Browser users are
@@ -200,6 +228,8 @@ reconnected automatically within a few seconds; terminal users have to run the c
   use any name that's free at that moment.
 - Public messages live only in RAM (the last 50), so a restart wipes them. Private messages are
   never stored; they just pass through.
+- Voice notes and pictures are files on the VM for up to 7 days, and anyone with the link can
+  open them. That includes ones sent in private messages. The join page says so.
 - Browser traffic is encrypted (HTTPS/WSS). **Terminal client traffic on port 5000 is not**,
   because it's the plain-TCP protocol from the assignment. The chat page and the release notes say so.
 - Server logs (journald) contain usernames and IP addresses for connection events, which is
@@ -213,8 +243,9 @@ reconnected automatically within a few seconds; terminal users have to run the c
 |---|---|
 | `server.py` | Recent-history buffer sent on join (`CHAT_HISTORY_SIZE`), per-IP connection cap (`CHAT_MAX_PER_IP`, loopback exempt), IP block list (`CHAT_BLOCKED_IPS`). Protocol is unchanged apart from the extra `history` field in `join_ok`, which older clients ignore. |
 | `client.py` | Shows history on join; release build has the public server baked in, asks for server and username when double-clicked, and pauses before closing so errors can be read. |
-| `web/gateway.py` | New. WebSocket ↔ TCP bridge, static file server, `/healthz`, origin check, per-IP limit. |
-| `web/static/` | New. The browser chat (HTML/CSS/JS, no external libraries or fonts). |
+| `web/gateway.py` | New. WebSocket ↔ TCP bridge, static file server, `/healthz`, `/stats.json`, media uploads (type checked from the file's bytes, 3 MB cap, 20 per 10 min per IP), byte-range serving so audio plays on iPhones, optional Giphy search, origin check, per-IP limit. |
+| `web/static/` | New. The browser chat and the `/stats` dashboard (HTML/CSS/JS, no external libraries or fonts). |
 | `deploy/publish_web.sh`, `Caddyfile.template`, `chat-gateway.service`, `duckdns-update.*` | New. One-command HTTPS deployment. |
 | `.github/workflows/` | New. Tests on every push; Windows `.exe` release on every `v*` tag. |
-| `tests/test_chat.py`, `tests/test_gateway.py` | 4 new server tests and 7 gateway tests (36 in total). |
+| `tests/test_chat.py`, `tests/test_gateway.py` | 14 new server tests and 15 gateway tests (54 in total). |
+| Protocol additions | Typing, delivery acks, reactions, replies, attachment links and a stats request. All optional, so the original terminal client still works. See the README's protocol section. |

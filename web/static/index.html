@@ -8,55 +8,80 @@
   <meta name="theme-color" content="#0f1419">
   <link rel="icon" href="favicon.svg" type="image/svg+xml">
   <link rel="stylesheet" href="style.css">
+  <script src="theme.js"></script>
   <script src="app.js" defer></script>
 </head>
 <body>
 
 <!-- ============================== join screen ============================== -->
 <main id="join-view" class="join">
-  <section class="join-card">
-    <div class="brand">
-      <span class="brand-mark" aria-hidden="true">
-        <svg viewBox="0 0 32 32"><path d="M4 9h10M18 9h10M4 16h24M4 23h6M14 23h14" /></svg>
-      </span>
-      <div>
-        <h1>TCP Chat</h1>
-        <p class="tagline">A public chat room running on a socket server I built from scratch.</p>
+  <button class="icon-btn theme-btn floating" data-theme-toggle aria-label="Switch light or dark theme">
+    <svg class="i-sun" viewBox="0 0 24 24"><circle cx="12" cy="12" r="4"/><path d="M12 2v2M12 20v2M4.9 4.9l1.4 1.4M17.7 17.7l1.4 1.4M2 12h2M20 12h2M4.9 19.1l1.4-1.4M17.7 6.3l1.4-1.4"/></svg>
+    <svg class="i-moon" viewBox="0 0 24 24"><path d="M20 14.5A8 8 0 0 1 9.5 4a8 8 0 1 0 10.5 10.5z"/></svg>
+  </button>
+
+  <div class="join-grid">
+    <section class="join-card">
+      <div class="brand">
+        <span class="brand-mark" aria-hidden="true">
+          <svg viewBox="0 0 32 32"><path d="M4 9h10M18 9h10M4 16h24M4 23h6M14 23h14" /></svg>
+        </span>
+        <div>
+          <h1>TCP Chat</h1>
+          <p class="tagline">A public chat room running on a socket server I built from scratch.</p>
+        </div>
       </div>
-    </div>
 
-    <form id="join-form" autocomplete="off" novalidate>
-      <label for="username">Pick a username</label>
-      <div class="join-row">
-        <input id="username" name="username" maxlength="20" placeholder="e.g. nas_dev"
-               pattern="[A-Za-z0-9_]{2,20}" spellcheck="false" autocapitalize="off" required>
-        <button type="submit" id="join-btn">Join room</button>
+      <form id="join-form" autocomplete="off" novalidate>
+        <label for="username">Pick a username</label>
+        <div class="join-row">
+          <input id="username" name="username" maxlength="20" placeholder="e.g. nas_dev"
+                 pattern="[A-Za-z0-9_]{2,20}" spellcheck="false" autocapitalize="off" required>
+          <button type="submit" id="join-btn" class="primary">Join room</button>
+        </div>
+        <p class="hint">2–20 letters, numbers or underscores.</p>
+        <p id="join-error" class="error" role="alert" hidden></p>
+      </form>
+
+      <div class="status-strip" id="server-status">
+        <span class="dot"></span><span class="status-text">Checking server…</span>
       </div>
-      <p class="hint">2–20 letters, numbers or underscores.</p>
-      <p id="join-error" class="error" role="alert" hidden></p>
-    </form>
 
-    <div class="status-strip" id="server-status">
-      <span class="dot"></span><span class="status-text">Checking server…</span>
-    </div>
+      <details class="terminal-box">
+        <summary>Prefer the terminal?</summary>
+        <p>The same room is open to the command-line client over plain TCP on port 5000.</p>
+        <pre><code id="terminal-cmd">python client.py --host this-site --username you</code></pre>
+        <p class="links">
+          <a href="https://github.com/SheisAddiee/tcp-chat/releases/latest" target="_blank" rel="noopener">Download for Windows</a>
+          <span aria-hidden="true">·</span>
+          <a href="https://github.com/SheisAddiee/tcp-chat" target="_blank" rel="noopener">Source on GitHub</a>
+        </p>
+      </details>
 
-    <details class="terminal-box">
-      <summary>Prefer the terminal?</summary>
-      <p>The same room is open to the command-line client over plain TCP on port 5000.</p>
-      <pre><code id="terminal-cmd">python client.py --host this-site --username you</code></pre>
-      <p class="links">
-        <a id="download-link" href="https://github.com/SheisAddiee/tcp-chat/releases/latest" target="_blank" rel="noopener">Download for Windows</a>
-        <span aria-hidden="true">·</span>
-        <a id="source-link" href="https://github.com/SheisAddiee/tcp-chat" target="_blank" rel="noopener">Source on GitHub</a>
+      <p class="fine-print">
+        This room is public. Text messages live only in the server's memory (the last 50 public ones)
+        and vanish when it restarts; private messages are never kept. Voice notes and pictures are
+        stored for 7 days so people can play them. Please don't share passwords or personal details.
       </p>
-    </details>
+    </section>
 
-    <p class="fine-print">
-      This room is public and not moderated around the clock. Messages are not saved to disk; the
-      last 50 public messages stay in memory until the server restarts. Private messages are never kept.
-      Please don't share passwords or personal details.
-    </p>
-  </section>
+    <section class="how" aria-labelledby="how-title">
+      <h2 id="how-title">How your message travels</h2>
+      <ol class="path">
+        <li><span class="node">Your browser</span><span class="wire">WebSocket over HTTPS · port 443</span></li>
+        <li><span class="node">Caddy</span><span class="wire">decrypts TLS, forwards locally</span></li>
+        <li><span class="node">Web gateway</span><span class="wire">one TCP connection per tab · JSON + "\n"</span></li>
+        <li><span class="node accent">TCP chat server <small>:5000</small></span><span class="wire">threads, queues, framing</span></li>
+        <li><span class="node">Terminal clients</span><span class="wire">raw TCP, same room</span></li>
+      </ol>
+      <div class="teaser" id="teaser">
+        <div><strong id="t-online">–</strong><span>online now</span></div>
+        <div><strong id="t-hour">–</strong><span>messages this hour</span></div>
+        <div><strong id="t-uptime">–</strong><span>server uptime</span></div>
+      </div>
+      <a class="stats-link" href="/stats">Open the live server dashboard →</a>
+    </section>
+  </div>
 </main>
 
 <!-- ============================== chat screen ============================== -->
@@ -73,37 +98,141 @@
     <div class="conn" id="conn" title="Round trip: browser → gateway → TCP server → back">
       <span class="dot"></span><span id="conn-text">connecting</span>
     </div>
-    <button class="text-btn" id="leave-btn">Leave</button>
+    <div class="top-actions">
+      <button class="icon-btn" id="inspector-btn" aria-label="Network inspector" title="Network inspector" aria-pressed="false">
+        <svg viewBox="0 0 24 24"><path d="M8 7l-5 5 5 5M16 7l5 5-5 5M13.5 4.5l-3 15"/></svg>
+      </button>
+      <a class="icon-btn" href="/stats" target="_blank" rel="noopener" aria-label="Live server stats" title="Live server stats">
+        <svg viewBox="0 0 24 24"><path d="M4 20V10M10 20V4M16 20v-7M22 20H2"/></svg>
+      </a>
+      <button class="icon-btn" id="sound-btn" aria-label="Sound and notifications" title="Sound and notifications" aria-pressed="true">
+        <svg class="i-bell" viewBox="0 0 24 24"><path d="M6 16V11a6 6 0 0 1 12 0v5l1.5 2h-15zM10 21h4"/></svg>
+        <svg class="i-bell-off" viewBox="0 0 24 24"><path d="M6 16V11a6 6 0 0 1 9.5-4.9M18 11v5l1.5 2H8M10 21h4M3 3l18 18"/></svg>
+      </button>
+      <button class="icon-btn theme-btn" data-theme-toggle aria-label="Switch light or dark theme" title="Theme">
+        <svg class="i-sun" viewBox="0 0 24 24"><circle cx="12" cy="12" r="4"/><path d="M12 2v2M12 20v2M4.9 4.9l1.4 1.4M17.7 17.7l1.4 1.4M2 12h2M20 12h2M4.9 19.1l1.4-1.4M17.7 6.3l1.4-1.4"/></svg>
+        <svg class="i-moon" viewBox="0 0 24 24"><path d="M20 14.5A8 8 0 0 1 9.5 4a8 8 0 1 0 10.5 10.5z"/></svg>
+      </button>
+      <button class="text-btn" id="leave-btn">Leave</button>
+    </div>
   </header>
 
   <aside class="people" id="people" aria-label="People online">
     <h3>Online <span id="people-count">0</span></h3>
     <ul id="people-list"></ul>
-    <p class="people-hint">Tap a name to send a private message.</p>
+    <p class="people-hint">Tap a name to send a private message. <span class="legend"><span class="kind-dot web"></span>browser <span class="kind-dot terminal"></span>terminal</span></p>
   </aside>
   <div class="scrim" id="scrim" hidden></div>
 
   <section class="messages" id="messages" aria-live="polite" aria-label="Messages">
     <div class="empty" id="empty">No messages yet. Say hello 👋</div>
   </section>
+  <div class="drop-hint" id="drop-hint" hidden>Drop an image or GIF to send it</div>
 
   <button class="jump" id="jump" hidden>New messages ↓</button>
 
-  <footer class="composer">
-    <div class="dm-chip" id="dm-chip" hidden>
-      <span>Private to <strong id="dm-target"></strong></span>
-      <button type="button" id="dm-cancel" aria-label="Cancel private message">×</button>
+  <footer class="composer" id="composer">
+    <div class="typing" id="typing" aria-live="polite"></div>
+    <div class="chips">
+      <div class="chip dm-chip" id="dm-chip" hidden>
+        <span>Private to <strong id="dm-target"></strong></span>
+        <button type="button" id="dm-cancel" aria-label="Cancel private message">×</button>
+      </div>
+      <div class="chip reply-chip" id="reply-chip" hidden>
+        <span>Replying to <strong id="reply-who"></strong> <em id="reply-text"></em></span>
+        <button type="button" id="reply-cancel" aria-label="Cancel reply">×</button>
+      </div>
     </div>
+
     <form id="send-form">
+      <div class="tools">
+        <button type="button" class="tool" id="emoji-btn" aria-label="Emoji" title="Emoji">
+          <svg viewBox="0 0 24 24"><circle cx="12" cy="12" r="9"/><path d="M8 14.5c1 1.3 2.3 2 4 2s3-.7 4-2"/><circle cx="9" cy="10" r=".6" fill="currentColor"/><circle cx="15" cy="10" r=".6" fill="currentColor"/></svg>
+        </button>
+        <button type="button" class="tool" id="attach-btn" aria-label="Send an image or GIF" title="Image or GIF">
+          <svg viewBox="0 0 24 24"><rect x="3" y="4" width="18" height="16" rx="2.5"/><circle cx="9" cy="10" r="1.8"/><path d="M21 16l-5.5-5.5L6 20"/></svg>
+        </button>
+        <button type="button" class="tool gif-tool" id="gif-btn" aria-label="Search GIFs" title="Search GIFs" hidden>GIF</button>
+        <input type="file" id="file-input" accept="image/png,image/jpeg,image/webp,image/gif" hidden>
+      </div>
       <textarea id="input" rows="1" maxlength="2000" placeholder="Message #general" aria-label="Message"></textarea>
-      <button type="submit" id="send-btn" aria-label="Send">
+      <button type="button" class="round mic" id="mic-btn" aria-label="Record a voice note" title="Record a voice note">
+        <svg viewBox="0 0 24 24"><rect x="9" y="3" width="6" height="11" rx="3"/><path d="M5.5 11a6.5 6.5 0 0 0 13 0M12 17.5V21"/></svg>
+      </button>
+      <button type="submit" class="round send" id="send-btn" aria-label="Send">
         <svg viewBox="0 0 24 24"><path d="M4 12l16-8-6 16-2.5-6.5z"/></svg>
       </button>
     </form>
-    <p class="composer-hint"><span>Enter to send · Shift+Enter for a new line · /help for commands</span><span id="counter"></span></p>
+
+    <div class="recorder" id="recorder" hidden>
+      <button type="button" class="round ghost" id="rec-cancel" aria-label="Discard voice note">
+        <svg viewBox="0 0 24 24"><path d="M4 7h16M9 7V4h6v3M6 7l1 13h10l1-13"/></svg>
+      </button>
+      <span class="rec-dot"></span>
+      <span class="rec-time" id="rec-time">0:00</span>
+      <div class="rec-wave" id="rec-wave"></div>
+      <button type="button" class="round send" id="rec-send" aria-label="Send voice note">
+        <svg viewBox="0 0 24 24"><path d="M4 12l16-8-6 16-2.5-6.5z"/></svg>
+      </button>
+    </div>
+
+    <p class="composer-hint"><span>Enter to send · Shift+Enter new line · /help · paste or drop images</span><span id="counter"></span></p>
+
+    <div class="popover emoji-pop" id="emoji-pop" hidden></div>
+    <div class="popover gif-pop" id="gif-pop" hidden>
+      <input id="gif-search" type="search" placeholder="Search GIFs" autocomplete="off">
+      <div class="gif-grid" id="gif-grid"></div>
+      <p class="gif-attr">Powered by GIPHY</p>
+    </div>
   </footer>
+
+  <!-- ---------------------------- network inspector ---------------------------- -->
+  <aside class="inspector" id="inspector" aria-label="Network inspector" hidden>
+    <header>
+      <h3>Network inspector</h3>
+      <button class="icon-btn" id="inspector-close" aria-label="Close inspector">
+        <svg viewBox="0 0 24 24"><path d="M6 6l12 12M18 6L6 18"/></svg>
+      </button>
+    </header>
+
+    <div class="ins-scroll">
+      <section>
+        <h4>Connection path</h4>
+        <ol class="hops" id="hops"></ol>
+      </section>
+
+      <section>
+        <h4>Round-trip time <span class="muted" id="rtt-summary"></span></h4>
+        <svg class="rtt-chart" id="rtt-chart" viewBox="0 0 300 70" preserveAspectRatio="none" role="img" aria-label="Round-trip time history"></svg>
+        <p class="muted small">A <code>ping</code> frame travels browser → gateway → TCP → server and the <code>pong</code> comes back the same way.</p>
+      </section>
+
+      <section>
+        <h4>Traffic on this connection</h4>
+        <div class="counters">
+          <div><span>Frames sent</span><strong id="c-out">0</strong></div>
+          <div><span>Frames received</span><strong id="c-in">0</strong></div>
+          <div><span>Bytes sent</span><strong id="c-bout">0 B</strong></div>
+          <div><span>Bytes received</span><strong id="c-bin">0 B</strong></div>
+        </div>
+      </section>
+
+      <section class="frames-section">
+        <h4>Frames
+          <span class="frame-tools">
+            <label><input type="checkbox" id="hide-noise" checked> hide ping/typing</label>
+            <button type="button" class="mini" id="frames-pause">Pause</button>
+            <button type="button" class="mini" id="frames-clear">Clear</button>
+          </span>
+        </h4>
+        <ol class="frames" id="frames"></ol>
+        <p class="muted small">Each chat frame is one line of JSON ending in a newline byte (<code>0x0A</code>). Click a frame to see its bytes. Files are not sent over TCP: they go to the gateway as a binary WebSocket frame and only their link is chatted.</p>
+      </section>
+    </div>
+  </aside>
 </div>
 
+<div class="lightbox" id="lightbox" hidden><img id="lightbox-img" alt=""></div>
 <div class="toast" id="toast" role="status" hidden></div>
 </body>
 </html>

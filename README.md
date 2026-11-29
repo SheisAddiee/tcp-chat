@@ -10,8 +10,8 @@ Repository: https://github.com/SheisAddiee/tcp-chat
 - Detects graceful leaves, crashed clients, idle/dead connections and server shutdown
 - Per-client outbound queues, so one slow client cannot hold up the others
 - Input validation, message size limits, rate limiting and a server-side connection/error log
-- 36 automated tests over real sockets (the 25 from the assignment, plus 11 for the public version)
-- Public version: a browser chat over HTTPS that shares one room with the terminal clients, and a Windows `.exe` release ([docs/PUBLISHING.md](docs/PUBLISHING.md))
+- 54 automated tests over real sockets (the 25 from the assignment, plus 29 for the public version)
+- Public version: a browser chat over HTTPS that shares one room with the terminal clients, with voice notes, images and GIFs, reactions, replies, typing indicators, delivery ticks, a live network inspector and a `/stats` dashboard; plus a Windows `.exe` release ([docs/PUBLISHING.md](docs/PUBLISHING.md), demo script in [docs/DEMO.md](docs/DEMO.md))
 - Tools for the four TCP experiments and a separate TCP vs UDP comparison ([docs/EXPERIMENTS.md](docs/EXPERIMENTS.md))
 
 The full write-up, with all measurements, packet captures and analysis, is in the lab report (CSC 423 Laboratory Technical Report).
@@ -43,10 +43,10 @@ The version submitted for CSC 423 is tagged `csc423-submission`.
 | `server.py` | Multi-client TCP server |
 | `client.py` | Terminal chat client |
 | `test_framing.py` | Framing test against the live server: three messages in one send, one message in 2-byte pieces |
-| `tests/test_chat.py` | Server tests (25 from the assignment + 4 for history, per-IP limit and blocking) |
-| `tests/test_gateway.py` | 7 tests for the web gateway (needs `pip install -r web/requirements.txt`) |
+| `tests/test_chat.py` | Server tests (25 from the assignment + 14 for history, limits, typing, ticks, reactions, replies, attachments and stats) |
+| `tests/test_gateway.py` | 15 tests for the web gateway: bridging, uploads, media serving, stats, GIF parsing (needs `pip install -r web/requirements.txt`) |
 | `web/gateway.py` | WebSocket ↔ TCP bridge for browsers; also serves the chat page |
-| `web/static/` | Browser chat page (HTML, CSS, JS; no external libraries) |
+| `web/static/` | Browser chat page and `/stats` dashboard (HTML, CSS, JS; no external libraries) |
 | `experiments/compare_tcp_udp.py` | TCP vs UDP comparison: numbered messages, loss/order/latency (separate from the chat) |
 | `experiments/tcp_bench.py` | RTT, throughput, slow-receiver flow control, RST abort, split-message framing demo |
 | `experiments/netem.sh` | Controlled loss/delay on the loopback interface with `tc netem` |
@@ -56,6 +56,7 @@ The version submitted for CSC 423 is tagged `csc423-submission`.
 | `docs/EXPERIMENTS.md` | Step-by-step commands for the TCP experiments and the comparison |
 | `docs/TEST_LOG.md` | Test log |
 | `docs/PUBLISHING.md` | How the public version is deployed and run |
+| `docs/DEMO.md` | Step-by-step demo script for presenting the project |
 | `deploy/` | systemd services, VM setup script, `publish_web.sh` (HTTPS with Caddy + DuckDNS) |
 | `.github/workflows/` | Tests on every push; Windows client build on every `v*` tag |
 | `.env.example` | Configuration template (copy to `.env`) |
@@ -164,6 +165,30 @@ S→C {"type":"join_ok","username":"alice","users":["alice","bob"],"ts":"2026-11
 C→S {"type":"message","text":"hello bob"}
 S→* {"type":"message","from":"alice","text":"hello bob","ts":"2026-11-10T09:50:24+00:00"}
 ```
+
+### Additions for the public version
+
+These are optional fields and message types. Clients that don't know them (like the original
+terminal client) simply ignore them, so the assignment protocol above still works unchanged.
+
+| Direction | type / field | meaning |
+|---|---|---|
+| C→S | `join.client` | `"web"` or `"terminal"`, shown in the people list and on the stats page |
+| C→S | `message.cid`, `private.cid` | Client message id; echoed back, and the server replies with an `ack` |
+| S→C | `ack` (`cid`, `mid`, `delivered_to`) | How many connected clients the message was handed to (✓✓ in the browser) |
+| S→C | `message.mid` | Server id of a public message, used for reactions and replies |
+| C→S | `message.reply_to` | `mid` of the message being replied to; the server attaches a short quote |
+| C↔S | `typing` (`to` optional) | "Someone is typing"; throttled to one per 1.5 s, not counted as a message |
+| C→S | `react` (`mid`, `emoji`) | Toggle one of 👍 ❤️ 😂 😮 🎉 👀 on a recent public message |
+| S→C | `reaction` (`mid`, `emoji`, `users`, `by`) | Current list of who reacted with that emoji |
+| C→S | `message.attachment` | `{kind: voice/image/gif, url, duration?, peaks?, w?, h?}`; the URL must be a `/media/…` link from the gateway or a Giphy link |
+| C→S | `stats` (as the first and only message) | One-shot request for the dashboard numbers; the server answers and closes |
+
+Files never travel through the chat server. The browser sends a voice note or picture to the web
+gateway as a binary WebSocket frame. The gateway checks the real file type from its first bytes,
+saves it, and returns a short link, and only that link goes into the chat message. Real chat apps
+keep media on a separate store for the same reason: large files would hold up everyone else's
+messages on the same connection, and the 16 KB frame limit protects the server's memory.
 
 ## How disconnections are handled
 

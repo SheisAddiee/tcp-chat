@@ -7,6 +7,7 @@ Run from the project folder:  python -m unittest -v
 
 from __future__ import annotations
 
+import json
 import os
 import socket
 import sys
@@ -358,6 +359,125 @@ class ChatServerTests(unittest.TestCase):
         self.server.blocked = {"198.51.100.9"}
         self.assertFalse(self.server._claim_ip("198.51.100.9"))
         self.assertTrue(self.server._claim_ip("198.51.100.10"))
+
+
+    # ---- chat-app features (typing, ticks, reactions, replies, attachments, stats) ----
+
+    def test_typing_goes_to_others_and_is_throttled(self):
+        alice, bob = self.client("alice"), self.client("bob")
+        alice.send({"type": "typing"})
+        alice.send({"type": "typing"})            # within 1.5 s: dropped
+        alice.send({"type": "message", "text": "done"})
+        self.assertEqual(bob.recv_type("typing")["from"], "alice")
+        nxt = bob.recv_type("message")             # no second typing notice before it
+        self.assertEqual(nxt["text"], "done")
+
+    def test_private_typing_only_reaches_target(self):
+        alice, bob, carol = self.client("alice"), self.client("bob"), self.client("carol")
+        alice.send({"type": "typing", "to": "bob"})
+        alice.send({"type": "message", "text": "x"})
+        note = bob.recv_type("typing")
+        self.assertTrue(note["private"])
+        self.assertEqual(carol.recv_type("message")["text"], "x")   # carol saw no typing first
+        bob.recv_type("message")
+
+    def test_ack_reports_delivery_and_echoes_cid(self):
+        alice, bob = self.client("alice"), self.client("bob")
+        alice.send({"type": "message", "text": "hi", "cid": "c1"})
+        echo = alice.recv_type("message")
+        self.assertEqual((echo["cid"], echo["text"]), ("c1", "hi"))
+        ack = alice.recv_type("ack")
+        self.assertEqual((ack["cid"], ack["delivered_to"], ack["mid"]), ("c1", 1, echo["mid"]))
+        alice.send({"type": "private", "to": "bob", "text": "dm", "cid": "c2"})
+        self.assertEqual(alice.recv_type("ack")["delivered_to"], 1)
+        self.assertEqual(bob.recv_type("private")["cid"], "c2")
+
+    def test_terminal_style_messages_get_no_ack(self):
+        alice, bob = self.client("alice"), self.client("bob")
+        alice.send({"type": "message", "text": "no cid"})
+        alice.send({"type": "ping"})
+        self.assertEqual(alice.recv_type("message")["text"], "no cid")
+        self.assertEqual(alice.recv()["type"], "pong")             # nothing in between
+
+    def test_reaction_toggles_and_is_kept_in_history(self):
+        alice, bob = self.client("alice"), self.client("bob")
+        alice.send({"type": "message", "text": "react to me"})
+        mid = bob.recv_type("message")["mid"]
+        bob.send({"type": "react", "mid": mid, "emoji": "👍"})
+        r = alice.recv_type("reaction")
+        self.assertEqual((r["mid"], r["emoji"], r["users"], r["by"]), (mid, "👍", ["bob"], "bob"))
+        carol = RawClient(self.port)
+        self.clients.append(carol)
+        hist = carol.join("carol")["history"]
+        self.assertEqual(hist[-1]["reactions"], {"👍": ["bob"]})
+        bob.send({"type": "react", "mid": mid, "emoji": "👍"})    # toggle off
+        self.assertEqual(alice.recv_type("reaction")["users"], [])
+
+    def test_bad_reactions_rejected(self):
+        alice = self.client("alice")
+        alice.send({"type": "react", "mid": 999, "emoji": "👍"})
+        self.assertEqual(alice.recv_type("error")["code"], "not_found")
+        alice.send({"type": "react", "mid": 1, "emoji": "💩"})
+        self.assertEqual(alice.recv_type("error")["code"], "bad_reaction")
+
+    def test_reply_quotes_original(self):
+        alice, bob = self.client("alice"), self.client("bob")
+        alice.send({"type": "message", "text": "original message"})
+        mid = bob.recv_type("message")["mid"]
+        bob.send({"type": "message", "text": "my reply", "reply_to": mid})
+        reply = alice.recv_type("message")
+        while reply["text"] != "my reply":
+            reply = alice.recv_type("message")
+        self.assertEqual(reply["reply_to"], {"mid": mid, "from": "alice", "text": "original message"})
+
+    def test_attachment_links_validated(self):
+        alice, bob = self.client("alice"), self.client("bob")
+        good = {"kind": "voice", "url": "/media/" + "a" * 32 + ".webm", "duration": 4.26,
+                "peaks": [10, 50, 90], "evil": "<script>"}
+        alice.send({"type": "message", "text": "", "attachment": good})
+        msg = bob.recv_type("message")
+        self.assertEqual(msg["attachment"], {"kind": "voice", "url": good["url"],
+                                             "duration": 4.3, "peaks": [10, 50, 90]})
+        gif = {"kind": "gif", "url": "https://media2.giphy.com/media/abc123/giphy.gif"}
+        alice.send({"type": "message", "text": "lol", "attachment": gif})
+        self.assertEqual(bob.recv_type("message")["attachment"]["url"], gif["url"])
+        for bad in ({"kind": "voice", "url": "https://evil.example/x.webm"},
+                    {"kind": "image", "url": "/media/../../etc/passwd"},
+                    {"kind": "image", "url": "https://media.giphy.com/media/x/giphy.gif"},  # giphy only for gif
+                    {"kind": "exe", "url": "/media/" + "b" * 32 + ".png"},
+                    "not a dict"):
+            alice.send({"type": "message", "text": "x", "attachment": bad})
+            self.assertEqual(alice.recv_type("error")["code"], "bad_attachment", bad)
+
+    def test_long_history_is_trimmed_to_fit_one_frame(self):
+        alice = self.client("alice")
+        for i in range(20):
+            alice.send({"type": "message", "text": f"{i:02d}" + "x" * 1990})
+            alice.recv_type("message")
+            time.sleep(0.5 if i % 18 == 17 else 0)     # stay under the rate limit
+        late = RawClient(self.port)
+        self.clients.append(late)
+        reply = late.join("late")
+        self.assertEqual(reply["type"], "join_ok")
+        self.assertLess(len(reply["history"]), 20)
+        self.assertTrue(reply["history"][-1]["text"].startswith("19"))   # newest kept
+
+    def test_stats_probe(self):
+        alice, bob = self.client("alice"), self.client("bob")
+        alice.send({"type": "message", "text": "one"})
+        bob.recv_type("message")
+        probe = RawClient(self.port)
+        self.clients.append(probe)
+        probe.send({"type": "stats"})
+        stats = probe.recv()
+        self.assertEqual(stats["type"], "stats")
+        self.assertEqual((stats["online"], stats["messages_public"]), (2, 1))
+        self.assertEqual(stats["messages_per_minute"][-1], 1)
+        self.assertEqual(len(stats["messages_per_minute"]), 60)
+        self.assertGreater(stats["bytes_in"], 0)
+        self.assertGreater(stats["bytes_out"], 0)
+        self.assertIsNone(probe.recv())                     # server closes after replying
+        self.assertNotIn("127.0.0.1", json.dumps(stats))   # no IP addresses exposed
 
 
 if __name__ == "__main__":
