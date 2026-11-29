@@ -30,7 +30,7 @@ from collections import Counter, deque
 from datetime import datetime, timezone
 from typing import Dict, Optional
 
-from protocol import FrameReader, FrameTooLarge, ProtocolError, encode
+from protocol import RECV_CHUNK, FrameReader, FrameTooLarge, ProtocolError, encode
 
 # ---------------------------------------------------------------- settings ---
 
@@ -40,6 +40,8 @@ MAX_CLIENTS = 100
 JOIN_TIMEOUT = 10          # seconds a new connection has to send "join"
 IDLE_TIMEOUT = 60          # drop clients silent for this long (clients ping every 20s)
 OUTBOUND_QUEUE_SIZE = 200  # if a client falls this far behind, drop it
+DRAIN_TIMEOUT = 0.5        # seconds to read leftover client data before closing (avoids RST)
+DRAIN_LIMIT = 1_000_000    # never read more than this while closing
 RATE_LIMIT = (20, 10.0)    # max 20 messages per 10 seconds per client
 MAX_PER_IP = int(os.getenv("CHAT_MAX_PER_IP", "5"))      # direct TCP connections per address
 HISTORY_SIZE = int(os.getenv("CHAT_HISTORY_SIZE", "50"))  # recent public messages kept in memory
@@ -230,15 +232,29 @@ class ClientConnection:
             return
         self.closed.set()
         if force:
-            self._shutdown_socket()
+            self._shutdown_socket(graceful=False)
         try:
             self.outbox.put_nowait(None)
         except queue.Full:
-            self._shutdown_socket()
+            self._shutdown_socket(graceful=False)
 
-    def _shutdown_socket(self) -> None:
+    def _shutdown_socket(self, graceful: bool = True) -> None:
         try:
-            # shutdown() sends FIN to the client and wakes our reader thread
+            if graceful:
+                # Half-close first: send FIN, then read and throw away anything
+                # the client is still sending. Closing a socket while unread
+                # data is waiting makes the OS send RST instead of FIN, and on
+                # Windows that RST makes the client discard our last message
+                # (for example the "too_large" error) before reading it.
+                self.sock.shutdown(socket.SHUT_WR)
+                self.sock.settimeout(DRAIN_TIMEOUT)
+                deadline, drained = time.monotonic() + DRAIN_TIMEOUT, 0
+                while time.monotonic() < deadline and drained < DRAIN_LIMIT:
+                    chunk = self.sock.recv(RECV_CHUNK)
+                    if not chunk:          # the client closed its side too
+                        break
+                    drained += len(chunk)
+            # shutdown() also wakes our reader thread if it is blocked in recv()
             self.sock.shutdown(socket.SHUT_RDWR)
         except OSError:
             pass
