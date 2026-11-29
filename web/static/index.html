@@ -73,6 +73,7 @@
         <li><span class="node">Web gateway</span><span class="wire">one TCP connection per tab · JSON + "\n"</span></li>
         <li><span class="node accent">TCP chat server <small>:5000</small></span><span class="wire">threads, queues, framing</span></li>
         <li><span class="node">Terminal clients</span><span class="wire">raw TCP, same room</span></li>
+        <li><span class="node">Voice &amp; video calls</span><span class="wire">browser ↔ browser over UDP (WebRTC)</span></li>
       </ol>
       <div class="teaser" id="teaser">
         <div><strong id="t-online">–</strong><span>online now</span></div>
@@ -217,6 +218,12 @@
         </div>
       </section>
 
+      <section class="call-section" id="ins-call" hidden>
+        <h4>Call over UDP <span class="muted" id="ins-call-peer"></span></h4>
+        <div class="counters call-grid" id="ins-call-grid"></div>
+        <p class="muted small">The call's audio and video don't use the TCP chat connection. They travel as RTP packets over UDP, straight between the two browsers or through the TURN relay on the VM. A lost UDP packet is never resent; the audio just skips a few milliseconds. TCP would stop and wait for it.</p>
+      </section>
+
       <section class="frames-section">
         <h4>Frames
           <span class="frame-tools">
@@ -231,6 +238,36 @@
     </div>
   </aside>
 </div>
+
+<!-- ------------------------------------------------------------ call panel -->
+<section class="call-panel" id="call" hidden aria-live="polite" aria-label="Call">
+  <div class="call-stage" id="call-stage">
+    <video id="remote-video" autoplay playsinline hidden></video>
+    <div class="call-avatar" id="call-avatar"></div>
+    <video id="local-video" autoplay playsinline muted hidden></video>
+  </div>
+  <div class="call-info">
+    <strong id="call-name"></strong>
+    <span id="call-status">Calling…</span>
+  </div>
+  <div class="call-net" id="call-net"></div>
+  <div class="call-controls">
+    <button type="button" class="cbtn" id="call-mute" aria-label="Mute microphone" aria-pressed="false" hidden>
+      <svg class="i-mic" viewBox="0 0 24 24"><rect x="9" y="3" width="6" height="11" rx="3"/><path d="M5.5 11a6.5 6.5 0 0 0 13 0M12 17.5V21"/></svg>
+      <svg class="i-mic-off" viewBox="0 0 24 24"><path d="M9 9V6a3 3 0 0 1 6 0v5M15 13.5A3 3 0 0 1 9 11M5.5 11a6.5 6.5 0 0 0 10.6 5M18.5 11a6.5 6.5 0 0 1-.6 2.7M12 17.5V21M3 3l18 18"/></svg>
+    </button>
+    <button type="button" class="cbtn" id="call-cam" aria-label="Turn camera on" aria-pressed="false" hidden>
+      <svg viewBox="0 0 24 24"><rect x="3" y="6" width="13" height="12" rx="2"/><path d="M16 10l5-3v10l-5-3z"/></svg>
+    </button>
+    <button type="button" class="cbtn accept" id="call-accept" aria-label="Accept call" hidden>
+      <svg viewBox="0 0 24 24"><path d="M5 4h4l2 5-2.5 1.5a11 11 0 0 0 5 5L15 13l5 2v4a2 2 0 0 1-2 2A16 16 0 0 1 3 6a2 2 0 0 1 2-2"/></svg>
+    </button>
+    <button type="button" class="cbtn hang" id="call-end" aria-label="End call">
+      <svg viewBox="0 0 24 24"><path d="M5 4h4l2 5-2.5 1.5a11 11 0 0 0 5 5L15 13l5 2v4a2 2 0 0 1-2 2A16 16 0 0 1 3 6a2 2 0 0 1 2-2"/></svg>
+    </button>
+  </div>
+</section>
+<audio id="remote-audio" autoplay></audio>
 
 <div class="lightbox" id="lightbox" hidden><img id="lightbox-img" alt=""></div>
 <div class="toast" id="toast" role="status" hidden></div>

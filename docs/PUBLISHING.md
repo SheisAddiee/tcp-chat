@@ -171,6 +171,35 @@ never sent to anyone's browser and never goes into GitHub.
 everyone. To turn picture uploads off completely, set `WEB_UPLOADS=voice` in `.env` and restart
 `chat-gateway`.
 
+## 6c. Voice and video calls
+
+Calls work browser to browser. The set-up messages (ring, accept, connection details) go through
+the TCP chat server. The audio and video go over **UDP** (WebRTC): directly between the two
+browsers when their networks allow it, otherwise through a relay (TURN) on the VM.
+
+`publish_web.sh` installs and configures the relay (coturn) by itself. It creates a random secret
+in `/opt/tcp-chat/.env`, and the gateway uses it to give each browser a password that expires
+after 12 hours. You only need to open its ports in Azure, in one more inbound rule:
+
+1. Azure portal → your VM → **Networking** → **Create port rule** → **Inbound port rule**.
+2. Fill in:
+   - Destination port ranges: `3478,49160-49200`
+   - Protocol: **Any** (3478 is used over both UDP and TCP; 49160–49200 are UDP)
+   - Action: **Allow**
+   - Priority: `320`
+   - Name: `Allow-TURN-calls`
+3. **Add**, then run `sudo systemctl status coturn` on the VM. It should say `active (running)`.
+
+Test it: open the chat on your laptop (Wi-Fi) and phone (mobile data), and tap the phone icon next
+to the other name. During the call, the inspector's **Call over UDP** box shows whether it's going
+**direct** or **via relay**. On mobile data it will often be the relay.
+
+If calls ring but never connect ("no UDP path"), the relay ports are almost always the problem:
+check the NSG rule above, then `sudo journalctl -u coturn -n 30`.
+
+Data use: a voice call is about 50 kbit/s each way, and video about 0.5–1.5 Mbit/s. Only relayed
+calls use the VM's bandwidth, and Azure's free allowance covers a class demo easily.
+
 ## 7. Keeping it free and online
 
 - **Upgrade the Azure account to pay-as-you-go before the 30-day trial ends.** Microsoft's terms say
@@ -196,6 +225,7 @@ everyone. To turn picture uploads off completely, set `WEB_UPLOADS=voice` in `.e
 | Health check | `curl https://tcpchat-ade.duckdns.org/healthz` → `ok` |
 | Live numbers | open `https://tcpchat-ade.duckdns.org/stats` |
 | Media folder size | `du -sh /opt/tcp-chat/media` |
+| Call relay status | `sudo systemctl status coturn` · logs: `sudo journalctl -u coturn -n 30` |
 | Deploy an update | `cd ~/tcp-chat && git pull && sudo bash deploy/publish_web.sh tcpchat-ade.duckdns.org` |
 
 Restarting `chat-server` clears the in-memory history and disconnects everyone. Browser users are
@@ -230,6 +260,9 @@ reconnected automatically within a few seconds; terminal users have to run the c
   never stored; they just pass through.
 - Voice notes and pictures are files on the VM for up to 7 days, and anyone with the link can
   open them. That includes ones sent in private messages. The join page says so.
+- Calls are never recorded or stored. They're encrypted end to end by WebRTC (DTLS-SRTP), even
+  through the relay. In a direct call, each browser learns the other's public IP address, which is
+  how all peer-to-peer calling works.
 - Browser traffic is encrypted (HTTPS/WSS). **Terminal client traffic on port 5000 is not**,
   because it's the plain-TCP protocol from the assignment. The chat page and the release notes say so.
 - Server logs (journald) contain usernames and IP addresses for connection events, which is
@@ -247,5 +280,6 @@ reconnected automatically within a few seconds; terminal users have to run the c
 | `web/static/` | New. The browser chat and the `/stats` dashboard (HTML/CSS/JS, no external libraries or fonts). |
 | `deploy/publish_web.sh`, `Caddyfile.template`, `chat-gateway.service`, `duckdns-update.*` | New. One-command HTTPS deployment. |
 | `.github/workflows/` | New. Tests on every push; Windows `.exe` release on every `v*` tag. |
-| `tests/test_chat.py`, `tests/test_gateway.py` | 14 new server tests and 15 gateway tests (54 in total). |
-| Protocol additions | Typing, delivery acks, reactions, replies, attachment links and a stats request. All optional, so the original terminal client still works. See the README's protocol section. |
+| `tests/test_chat.py`, `tests/test_gateway.py` | 18 new server tests and 16 gateway tests (59 in total). |
+| Calls | `call` messages (invite, accept, offer, answer, ice, end…) relayed one-to-one by `server.py`; WebRTC in the browser; STUN/TURN via coturn (`deploy/turnserver.conf.template`); short-lived TURN passwords from the gateway. |
+| Protocol additions | Typing, delivery acks, reactions, replies, attachment links, call signalling and a stats request. All optional, so the original terminal client still works. See the README's protocol section. |

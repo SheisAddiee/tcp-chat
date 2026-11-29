@@ -58,7 +58,7 @@
     const c = s.clients || {};
     setTile("k-online", s.online, `${c.web || 0} browser · ${c.terminal || 0} terminal · peak ${s.peak_online}`);
     setTile("k-msgs", fmtNum(s.messages_public + s.messages_private),
-      `${fmtNum(s.messages_public)} public · ${fmtNum(s.messages_private)} private · ${fmtNum(s.reactions)} reactions`);
+      `${fmtNum(s.messages_public)} public · ${fmtNum(s.messages_private)} private · ${fmtNum(s.reactions)} reactions · ${fmtNum(s.calls || 0)} calls`);
     const a = s.attachments || {};
     setTile("k-media", fmtNum((a.voice || 0) + (a.image || 0) + (a.gif || 0)),
       `${a.voice || 0} voice notes · ${a.image || 0} images · ${a.gif || 0} GIFs`);

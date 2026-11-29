@@ -57,6 +57,11 @@ CLIENT_KINDS = {"web", "terminal"}
 MEDIA_URL_RE = re.compile(r"^/media/[a-f0-9]{32}\.(webm|ogg|m4a|mp4|gif|png|jpg|webp)$")
 GIPHY_URL_RE = re.compile(r"^https://media[0-9]?\.giphy\.com/media/[A-Za-z0-9/._-]{1,200}\.(gif|webp)(\?[A-Za-z0-9=&._-]{0,200})?$")
 ATTACHMENT_KINDS = {"voice", "image", "gif"}
+# Calls: the server only relays the set-up messages ("signalling") between two
+# browsers. The audio and video then flow over UDP (WebRTC), either directly
+# between the two browsers or through the TURN relay - never through this server.
+CALL_ACTIONS = {"invite", "accept", "decline", "cancel", "busy", "offer", "answer", "ice", "media", "end"}
+CALL_RATE_LIMIT = (150, 10.0)   # ICE candidates come in bursts, so calls get their own budget
 
 
 def blocked_ips() -> set:
@@ -106,6 +111,7 @@ class Stats:
         self.public = 0
         self.private = 0
         self.reactions = 0
+        self.calls = 0
         self.attachments = Counter()   # voice / image / gif
         self.bytes_in = 0
         self.bytes_out = 0
@@ -149,6 +155,7 @@ class Stats:
                 "messages_public": self.public,
                 "messages_private": self.private,
                 "reactions": self.reactions,
+                "calls": self.calls,
                 "attachments": {k: self.attachments.get(k, 0) for k in ("voice", "image", "gif")},
                 "bytes_in": self.bytes_in,
                 "bytes_out": self.bytes_out,
@@ -175,6 +182,7 @@ class ClientConnection:
         self.outbox: "queue.Queue[Optional[bytes]]" = queue.Queue(OUTBOUND_QUEUE_SIZE)
         self.closed = threading.Event()
         self.recent = deque()                  # timestamps for rate limiting
+        self.recent_calls = deque()            # same, for call signalling
         self.writer = threading.Thread(target=self._write_loop, daemon=True)
         self.writer.start()
 
@@ -236,14 +244,15 @@ class ClientConnection:
             pass
         self.sock.close()
 
-    def rate_limited(self) -> bool:
-        limit, window = RATE_LIMIT
+    def rate_limited(self, calls: bool = False) -> bool:
+        limit, window = CALL_RATE_LIMIT if calls else RATE_LIMIT
+        recent = self.recent_calls if calls else self.recent
         t = time.monotonic()
-        while self.recent and t - self.recent[0] > window:
-            self.recent.popleft()
-        if len(self.recent) >= limit:
+        while recent and t - recent[0] > window:
+            recent.popleft()
+        if len(recent) >= limit:
             return True
-        self.recent.append(t)
+        recent.append(t)
         return False
 
 
@@ -469,6 +478,9 @@ class ChatServer:
         if kind == "react":
             self._react(client, msg)
             return
+        if kind == "call":
+            self._call(client, msg)
+            return
         if kind not in ("message", "private"):
             client.send({"type": "error", "code": "unknown_type", "text": f"Unknown type '{kind}'"})
             return
@@ -566,6 +578,41 @@ class ChatServer:
                     quote["kind"] = m["attachment"]["kind"]
                 return quote
         return None
+
+    def _call(self, client: ClientConnection, msg: dict) -> None:
+        """Relay one call-signalling message to the other person in the call."""
+        action, call_id, to = msg.get("action"), msg.get("call_id"), msg.get("to")
+        if (action not in CALL_ACTIONS or not isinstance(call_id, str) or not 0 < len(call_id) <= 40
+                or not isinstance(to, str)):
+            client.send({"type": "error", "code": "bad_call", "text": "Bad call message"})
+            return
+        if client.rate_limited(calls=True):
+            client.send({"type": "error", "code": "rate_limited", "text": "Slow down"})
+            return
+        with self.lock:
+            target = self.clients.get(to.lower())
+        if target is None or target is client:
+            client.send({"type": "call", "action": "unavailable", "call_id": call_id, "from": to,
+                         "reason": "offline" if target is None else "self"})
+            return
+        if target.kind != "web":
+            client.send({"type": "call", "action": "unavailable", "call_id": call_id,
+                         "from": target.username, "reason": "not_web"})
+            return
+        out = {"type": "call", "action": action, "call_id": call_id, "from": client.username}
+        for key in ("sdp", "candidate", "video", "reason"):
+            if key in msg:
+                out[key] = msg[key]
+        if not target.send(out):
+            client.send({"type": "call", "action": "unavailable", "call_id": call_id,
+                         "from": target.username, "reason": "offline"})
+            return
+        if action == "accept":
+            with self.stats.lock:
+                self.stats.calls += 1
+            log.info("Call %s: %s accepted a call from %s", call_id, client.username, target.username)
+        elif action in ("invite", "end", "decline", "cancel"):
+            log.info("Call %s: %s %s -> %s", call_id, client.username, action, target.username)
 
     def _typing(self, client: ClientConnection, msg: dict) -> None:
         """Tell others that someone is typing. Throttled; not counted as a message."""

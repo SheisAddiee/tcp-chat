@@ -33,6 +33,9 @@ from __future__ import annotations
 
 import argparse
 import asyncio
+import base64
+import hashlib
+import hmac
 import json
 import logging
 import mimetypes
@@ -86,7 +89,7 @@ SECURITY_HEADERS = {
     ),
     "X-Content-Type-Options": "nosniff",
     "Referrer-Policy": "no-referrer",
-    "Permissions-Policy": "camera=(), microphone=(self), geolocation=()",
+    "Permissions-Policy": "camera=(self), microphone=(self), geolocation=()",
 }
 
 
@@ -130,7 +133,8 @@ class RateLimiter:
 class Gateway:
     def __init__(self, chat_host: str, chat_port: int, max_per_ip: int,
                  media_dir: Path | None = None, uploads: set[str] | None = None,
-                 max_upload: int = 3 * 1024 * 1024, giphy_key: str = ""):
+                 max_upload: int = 3 * 1024 * 1024, giphy_key: str = "",
+                 turn_host: str = "", turn_secret: str = "", turn_port: int = 3478):
         self.chat_host = chat_host
         self.chat_port = chat_port
         self.max_per_ip = max_per_ip
@@ -140,6 +144,7 @@ class Gateway:
         self.uploads = uploads if uploads is not None else set(ALLOWED_BY_KIND)
         self.max_upload = max_upload
         self.giphy_key = giphy_key
+        self.turn_host, self.turn_secret, self.turn_port = turn_host, turn_secret, turn_port
         self.upload_limit = RateLimiter(20, 600)     # 20 uploads per 10 minutes per IP
         self.gif_limit = RateLimiter(30, 60)         # 30 GIF searches per minute per IP
         self.uploads_done = 0
@@ -267,6 +272,28 @@ class Gateway:
             "media_bytes": sum(p.stat().st_size for p in files),
         }
         return self._json(stats)
+
+    # ---- calls: STUN/TURN servers for WebRTC ----
+
+    def ice_servers(self) -> list[dict]:
+        """
+        Where browsers find their public address (STUN) and, if a direct UDP
+        path is impossible, a relay (TURN) on our VM. TURN passwords use the
+        standard "TURN REST API" scheme: username = expiry time, password =
+        HMAC-SHA1 of it with a secret shared only with coturn. Nothing long-lived
+        is ever sent to a browser.
+        """
+        if not (self.turn_host and self.turn_secret):
+            return [{"urls": ["stun:stun.l.google.com:19302"]}]
+        username = f"{int(time.time()) + 12 * 3600}:tcpchat"
+        password = base64.b64encode(hmac.new(self.turn_secret.encode(), username.encode(),
+                                             hashlib.sha1).digest()).decode()
+        where = f"{self.turn_host}:{self.turn_port}"
+        return [
+            {"urls": [f"stun:{where}"]},
+            {"urls": [f"turn:{where}?transport=udp", f"turn:{where}?transport=tcp"],
+             "username": username, "credential": password},
+        ]
 
     # ---- uploads (voice notes, images, GIFs) ----
 
@@ -416,6 +443,8 @@ class Gateway:
             "uploads": sorted(self.uploads),
             "gif_search": bool(self.giphy_key) and "gif" in self.uploads,
             "max_upload": self.max_upload,
+            "ice_servers": self.ice_servers(),
+            "relay": bool(self.turn_host and self.turn_secret),
         })
 
         # Pings we send for keepalive get pongs back. TCP keeps replies in
@@ -507,7 +536,10 @@ async def run(args: argparse.Namespace) -> None:
                       media_dir=Path(os.getenv("MEDIA_DIR", str(ROOT.parent / "media"))),
                       uploads=uploads,
                       max_upload=int(env_float("WEB_MAX_UPLOAD_MB", 3) * 1024 * 1024),
-                      giphy_key=os.getenv("GIPHY_API_KEY", "").strip())
+                      giphy_key=os.getenv("GIPHY_API_KEY", "").strip(),
+                      turn_host=os.getenv("TURN_HOST", "").strip(),
+                      turn_secret=os.getenv("TURN_SECRET", "").strip(),
+                      turn_port=int(env_float("TURN_PORT", 3478)))
     origins = [o.strip() for o in args.origins.split(",") if o.strip()] or None
     max_age, max_total = env_float("MEDIA_MAX_AGE_DAYS", 7), env_float("MEDIA_MAX_TOTAL_MB", 500)
 
@@ -526,9 +558,10 @@ async def run(args: argparse.Namespace) -> None:
         ping_interval=25, ping_timeout=20,
         server_header=None,
     ) as server:
-        log.info("Web gateway on http://%s:%d -> chat server %s:%d (uploads: %s, GIF search: %s)",
+        log.info("Web gateway on http://%s:%d -> chat server %s:%d (uploads: %s, GIF search: %s, call relay: %s)",
                  args.host, args.port, args.chat_host, args.chat_port,
-                 ",".join(sorted(uploads)) or "off", "on" if gateway.giphy_key else "off")
+                 ",".join(sorted(uploads)) or "off", "on" if gateway.giphy_key else "off",
+                 f"{gateway.turn_host}:{gateway.turn_port}" if gateway.turn_secret else "off (STUN only)")
         janitor_task = asyncio.create_task(janitor())
         loop = asyncio.get_running_loop()
         stop = loop.create_future()

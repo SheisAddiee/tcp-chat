@@ -10,8 +10,8 @@ Repository: https://github.com/SheisAddiee/tcp-chat
 - Detects graceful leaves, crashed clients, idle/dead connections and server shutdown
 - Per-client outbound queues, so one slow client cannot hold up the others
 - Input validation, message size limits, rate limiting and a server-side connection/error log
-- 54 automated tests over real sockets (the 25 from the assignment, plus 29 for the public version)
-- Public version: a browser chat over HTTPS that shares one room with the terminal clients, with voice notes, images and GIFs, reactions, replies, typing indicators, delivery ticks, a live network inspector and a `/stats` dashboard; plus a Windows `.exe` release ([docs/PUBLISHING.md](docs/PUBLISHING.md), demo script in [docs/DEMO.md](docs/DEMO.md))
+- 59 automated tests over real sockets (the 25 from the assignment, plus 34 for the public version)
+- Public version: a browser chat over HTTPS that shares one room with the terminal clients, with voice and video calls over UDP (WebRTC), voice notes, images and GIFs, reactions, replies, typing indicators, delivery ticks, a live network inspector and a `/stats` dashboard; plus a Windows `.exe` release ([docs/PUBLISHING.md](docs/PUBLISHING.md), demo script in [docs/DEMO.md](docs/DEMO.md))
 - Tools for the four TCP experiments and a separate TCP vs UDP comparison ([docs/EXPERIMENTS.md](docs/EXPERIMENTS.md))
 
 The full write-up, with all measurements, packet captures and analysis, is in the lab report (CSC 423 Laboratory Technical Report).
@@ -25,7 +25,7 @@ The full write-up, with all measurements, packet captures and analysis, is in th
 | Terminal client | `python client.py --host dessy-tcpchat.duckdns.org --username <name>` |
 | Windows client | [Latest release](https://github.com/SheisAddiee/tcp-chat/releases/latest) (`tcp-chat.exe`, just double-click) |
 | Address | `102.37.218.84` (DuckDNS name `dessy-tcpchat.duckdns.org`) |
-| Ports | `5000` TCP chat · `443` HTTPS for the browser · `80` only for the certificate and redirect |
+| Ports | `5000` TCP chat · `443` HTTPS for the browser · `80` only for the certificate and redirect · `3478` + `49160–49200` UDP for the call relay |
 | Cloud | Microsoft Azure, South Africa North (Johannesburg) |
 | VM | `tcp-chat-vm`, Standard_B2ats_v2 (2 vCPU, 1 GiB RAM), Ubuntu Server 24.04 LTS |
 
@@ -50,6 +50,7 @@ The version submitted for CSC 423 is tagged `csc423-submission`.
 | Voice notes | Tap the mic, speak (up to 2 minutes), tap send. Others see a waveform and press play |
 | Pictures and GIFs | Picture button, paste, or drag a file in. Big photos are shrunk to 1600 px first |
 | GIF search | **GIF** button (powered by Giphy) |
+| Voice and video calls | Phone icon next to a name (or `/call <user>`). Starts as voice; either person can switch the camera on. Browser users only |
 | Typing indicator | "ada is typing…" under the messages, and next to the name in the people list |
 | Delivery ticks | 🕓 sending → ✓ the server has it → ✓✓ handed to the other people online (hover for the count) |
 | Mentions | `@name` highlights the message for that person and plays a sound |
@@ -59,7 +60,7 @@ The version submitted for CSC 423 is tagged `csc423-submission`.
 | Themes | Light or dark (sun/moon button); follows the device setting the first time |
 | Terminal and `.exe` users | Same room over raw TCP. They see replies, reactions and links to voice notes and pictures as text |
 
-Commands in the browser: `/help`, `/msg <user> <text>`, `/users`, `/inspect`, `/stats`, `/clear`, `/quit`.
+Commands in the browser: `/help`, `/msg <user> <text>`, `/call <user>`, `/users`, `/inspect`, `/stats`, `/clear`, `/quit`.
 Commands in the terminal client: `/msg <user> <text>`, `/users`, `/quit`.
 
 <p>
@@ -72,12 +73,15 @@ Commands in the terminal client: `/msg <user> <text>`, `/users`, `/quit`.
 ```mermaid
 flowchart LR
     B1["Browser<br/>(phone or laptop)"] -- "HTTPS + WebSocket (wss)<br/>port 443, TLS" --> CAD
+    B1 <-. "call audio/video: RTP over UDP<br/>(direct when NATs allow)" .-> B2["Another browser"]
+    B1 <-. "UDP via relay<br/>when direct fails" .-> TURN
     T1["Terminal client / tcp-chat.exe"] -- "raw TCP, port 5000<br/>newline-delimited JSON" --> SRV
     subgraph VM["Azure VM · dessy-tcpchat.duckdns.org"]
       CAD["Caddy<br/>Let's Encrypt certificate<br/>ends TLS"] -- "WebSocket on 127.0.0.1:8080" --> GW
       GW["web/gateway.py<br/>one TCP connection per browser tab<br/>stores voice notes and pictures"] -- "TCP 127.0.0.1:ephemeral → 127.0.0.1:5000<br/>same JSON lines as the terminal" --> SRV
       SRV["server.py :5000<br/>usernames, routing, rate limits,<br/>history, reactions, stats"]
       GW --- MED[("media/<br/>kept 7 days")]
+      TURN["coturn :3478<br/>STUN + TURN relay<br/>UDP 49160-49200"]
     end
 ```
 
@@ -91,6 +95,8 @@ flowchart LR
 4. **The server** handles the gateway's connections exactly like terminal clients: it checks the
    username, applies the rate limit, and queues the message for everyone else.
 5. **Terminal users** skip steps 1–3 and connect straight to port 5000.
+6. **Calls** are the exception: only their set-up goes this way. The audio and video go over UDP
+   (dotted lines), see [Voice and video calls](#voice-and-video-calls-over-udp).
 
 ### One message, frame by frame
 
@@ -147,6 +153,51 @@ connection (head-of-line blocking), and the server's 16 KB frame limit protects 
 the link is chatted, the way real chat apps keep media on a separate store. Files are deleted
 after 7 days.
 
+### Voice and video calls over UDP
+
+The chat itself is TCP. Calls use **WebRTC**, which sends audio and video as RTP packets over
+**UDP**. So the app uses both transports, each for what it suits.
+
+```mermaid
+sequenceDiagram
+    participant N as nas (browser)
+    participant S as server.py (TCP)
+    participant A as ada (browser)
+    participant T as coturn (STUN/TURN on the VM)
+    N->>S: call · invite
+    S->>A: call · invite (ringing)
+    A->>S: call · accept
+    S->>N: call · accept
+    N->>T: STUN: what's my public IP:port? (UDP)
+    A->>T: STUN (UDP)
+    N->>S: call · offer (SDP: codecs, DTLS fingerprint)
+    S->>A: call · offer
+    A->>S: call · answer (SDP)
+    S->>N: call · answer
+    N-->>A: call · ice candidates, both ways, via the server
+    Note over N,A: ICE tries each address pair and picks one that works
+    N->>A: audio/video: RTP over UDP, encrypted (DTLS-SRTP), direct...
+    N->>T: ...or through the TURN relay if no direct path exists
+    T->>A: relayed UDP
+    N->>S: call · end
+    S->>A: call · end
+```
+
+- **Signalling goes over TCP** through `server.py`, as `{"type":"call","action":...}` messages to
+  one person. The server checks the action, forwards it, and refuses calls to terminal users or
+  offline people. ICE candidates arrive in bursts, so call messages have their own rate limit
+  (150 per 10 s) instead of the chat's 20.
+- **Media goes over UDP** and never touches the chat server. If the server restarts mid-call, the
+  call keeps going; the call panel says "chat server offline, call still on UDP".
+- **NAT traversal:** STUN tells each browser its public address. When both are behind strict NAT
+  (common on mobile networks), TURN on the VM relays the UDP packets. The gateway gives each browser
+  a TURN password that expires after 12 hours: an HMAC of the expiry time with a secret that only
+  the gateway and coturn know.
+- **Why UDP:** a late voice packet is useless. UDP lets a lost packet stay lost (a 20 ms skip),
+  while TCP would hold back everything behind it until it's resent. The inspector's **Call over
+  UDP** box shows the live result: transport, direct or relayed path, round trip, jitter, packet
+  loss and packets per second.
+
 ### The stats dashboard
 
 ![Live stats dashboard](docs/images/stats-dashboard.webp)
@@ -164,6 +215,7 @@ closes the connection. The numbers live only in memory and contain no IP address
 | Voice notes, pictures | `/opt/tcp-chat/media` on the VM | 7 days (or sooner if the folder passes 500 MB) |
 | Usernames, IP addresses | Server log (journald), for joins and disconnects | Until the log rotates |
 | Stats counters | Server memory | Until the server restarts |
+| Calls | Nowhere; never recorded. Encrypted end to end (DTLS-SRTP), even through the relay | Not kept |
 
 ## Project layout
 
@@ -173,8 +225,8 @@ closes the connection. The numbers live only in memory and contain no IP address
 | `server.py` | Multi-client TCP server |
 | `client.py` | Terminal chat client |
 | `test_framing.py` | Framing test against the live server: three messages in one send, one message in 2-byte pieces |
-| `tests/test_chat.py` | Server tests (25 from the assignment + 14 for history, limits, typing, ticks, reactions, replies, attachments and stats) |
-| `tests/test_gateway.py` | 15 tests for the web gateway: bridging, uploads, media serving, stats, GIF parsing (needs `pip install -r web/requirements.txt`) |
+| `tests/test_chat.py` | Server tests (25 from the assignment + 18 for history, limits, typing, ticks, reactions, replies, attachments, calls and stats) |
+| `tests/test_gateway.py` | 16 tests for the web gateway: bridging, uploads, media serving, stats, GIF parsing, TURN passwords (needs `pip install -r web/requirements.txt`) |
 | `web/gateway.py` | WebSocket ↔ TCP bridge for browsers; also serves the chat page |
 | `web/static/` | Browser chat page and `/stats` dashboard (HTML, CSS, JS; no external libraries) |
 | `experiments/compare_tcp_udp.py` | TCP vs UDP comparison: numbered messages, loss/order/latency (separate from the chat) |
@@ -345,8 +397,8 @@ flowchart LR
     subgraph AZ["Azure free account · resource group csc423-tcp-chat · South Africa North"]
       PIP["Public IP 102.37.218.84 (Standard)<br/>translated to the VM's private IP 10.0.0.4"] --> NSG
       subgraph VNET["Virtual network → subnet"]
-        NSG["Network security group<br/>allow TCP 5000, 80, 443 from Any<br/>allow TCP 22 from Any (key-only SSH)<br/>DenyAllInBound (default)"] --> VM
-        VM["tcp-chat-vm · Standard_B2ats_v2 · Ubuntu 24.04<br/>systemd: chat-server, chat-gateway, caddy<br/>server.py on 0.0.0.0:5000 · gateway on 127.0.0.1:8080"]
+        NSG["Network security group<br/>allow TCP 5000, 80, 443 from Any<br/>allow 3478 + UDP 49160-49200 (call relay)<br/>allow TCP 22 from Any (key-only SSH)<br/>DenyAllInBound (default)"] --> VM
+        VM["tcp-chat-vm · Standard_B2ats_v2 · Ubuntu 24.04<br/>systemd: chat-server, chat-gateway, caddy, coturn<br/>server.py on 0.0.0.0:5000 · gateway on 127.0.0.1:8080"]
       end
     end
 ```
@@ -478,7 +530,8 @@ Then edit the NSG rule (VM → Networking → `allow-chat-5000` or the port 5000
 | Browser path | HTTPS with a Let's Encrypt certificate (Caddy). The WebSocket only accepts pages from this domain (origin check). Content-Security-Policy blocks outside scripts; messages are always shown as plain text |
 | Abuse limits | 20 messages per 10 s per connection, 5 connections per IP address, a blocklist (`CHAT_BLOCKED_IPS`), at most 100 users |
 | Uploads | File type checked from the file's bytes (never the name), no SVG, 3 MB cap, 20 uploads per 10 minutes per IP, random file names, deleted after 7 days |
-| API keys | The Giphy key and DuckDNS token live only on the VM (`/opt/tcp-chat/.env`, `/etc/duckdns.env`), never in this repository |
+| API keys | The Giphy key, TURN secret and DuckDNS token live only on the VM (`/opt/tcp-chat/.env`, `/etc/duckdns.env`), never in this repository |
+| Calls | Encrypted end to end by WebRTC (DTLS-SRTP). TURN needs a password that expires after 12 h; coturn refuses to relay into private networks, caps sessions and bandwidth, and only relays UDP |
 
 **The terminal connection on port 5000 is not encrypted.** This was deliberate for the assignment: it's about observing TCP, and with TLS the captures would show only encrypted records. The browser chat added later does use TLS (HTTPS), ending at Caddy on the VM. To encrypt the terminal client too, both ends would wrap their sockets with Python's `ssl` module, using the same certificate.
 
@@ -490,6 +543,7 @@ Then edit the NSG rule (VM → Networking → `allow-chat-5000` or the port 5000
 - History is only the last 50 public messages, in memory; a restart clears it
 - Ticks show the server handed a message to other connections, not that someone read it
 - Moderation is basic: block an IP address or delete a media file by hand
+- Calls are one-to-one and browser-only; a group call would need a media server (SFU)
 - Single server, no load balancer or failover
 - One reader and one writer thread per client suits a class-sized chat; thousands of users would need `asyncio`/`selectors`
 - Future work: accounts, saved history in a database, read receipts, encrypted terminal connections, and rooms besides `#general`

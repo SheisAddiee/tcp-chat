@@ -449,6 +449,60 @@ class ChatServerTests(unittest.TestCase):
             alice.send({"type": "message", "text": "x", "attachment": bad})
             self.assertEqual(alice.recv_type("error")["code"], "bad_attachment", bad)
 
+    # ---- calls (signalling only; media is WebRTC over UDP) ----
+
+    def web_client(self, name):
+        c = RawClient(self.port)
+        self.clients.append(c)
+        c.send({"type": "join", "username": name, "client": "web"})
+        self.assertEqual(c.recv_type("join_ok")["username"], name)
+        return c
+
+    def test_call_signalling_is_relayed_one_to_one(self):
+        alice, bob = self.web_client("alice"), self.web_client("bob")
+        carol = self.web_client("carol")
+        sdp = {"type": "offer", "sdp": "v=0\r\n" + "a=x\r\n" * 200}
+        steps = [(alice, bob, {"action": "invite", "video": False}),
+                 (bob, alice, {"action": "accept"}),
+                 (alice, bob, {"action": "offer", "sdp": sdp}),
+                 (bob, alice, {"action": "ice", "candidate": {"candidate": "candidate:1 1 udp 1 1.2.3.4 5 typ host"}}),
+                 (alice, bob, {"action": "end"})]
+        for sender, receiver, extra in steps:
+            to = "bob" if receiver is bob else "alice"
+            sender.send({"type": "call", "to": to, "call_id": "k1", **extra})
+            got = receiver.recv_type("call")
+            self.assertEqual((got["action"], got["call_id"]), (extra["action"], "k1"))
+            self.assertEqual(got["from"], "alice" if sender is alice else "bob")
+            for key, value in extra.items():
+                self.assertEqual(got[key], value)
+        carol.send({"type": "ping"})
+        self.assertEqual(carol.recv()["type"], "pong")      # carol saw none of it
+
+    def test_call_to_terminal_or_offline_user_is_refused(self):
+        alice = self.web_client("alice")
+        self.client("termy")                                  # joins without client=web
+        alice.send({"type": "call", "to": "termy", "call_id": "k2", "action": "invite"})
+        self.assertEqual(alice.recv_type("call")["reason"], "not_web")
+        alice.send({"type": "call", "to": "ghost", "call_id": "k3", "action": "invite"})
+        self.assertEqual(alice.recv_type("call")["reason"], "offline")
+        alice.send({"type": "call", "to": "termy", "call_id": "k4", "action": "dance"})
+        self.assertEqual(alice.recv_type("error")["code"], "bad_call")
+
+    def test_ice_bursts_do_not_hit_the_chat_rate_limit(self):
+        alice, bob = self.web_client("alice"), self.web_client("bob")
+        for i in range(40):
+            alice.send({"type": "call", "to": "bob", "call_id": "k5", "action": "ice", "candidate": {"n": i}})
+        for i in range(40):
+            self.assertEqual(bob.recv_type("call")["candidate"], {"n": i})
+        alice.send({"type": "message", "text": "still allowed to chat"})
+        self.assertEqual(bob.recv_type("message")["text"], "still allowed to chat")
+
+    def test_accepted_calls_are_counted(self):
+        alice, bob = self.web_client("alice"), self.web_client("bob")
+        bob.send({"type": "call", "to": "alice", "call_id": "k6", "action": "accept"})
+        alice.recv_type("call")
+        self.assertEqual(self.server.snapshot()["calls"], 1)
+
     def test_long_history_is_trimmed_to_fit_one_frame(self):
         alice = self.client("alice")
         for i in range(20):

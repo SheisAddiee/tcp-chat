@@ -1,0 +1,46 @@
+# Written to /etc/turnserver.conf by deploy/publish_web.sh.
+#
+# coturn: STUN + TURN for browser calls (WebRTC).
+#  - STUN tells each browser its public IP:port, so two browsers can try to
+#    send UDP straight to each other.
+#  - TURN is a relay for when that fails (e.g. strict mobile-network NAT):
+#    each browser sends its UDP media here and coturn forwards it.
+# The chat server never carries audio or video.
+
+listening-port=3478
+external-ip=__PUBLIC_IP__/__PRIVATE_IP__
+min-port=49160
+max-port=49200
+realm=__DOMAIN__
+
+# Passwords are short-lived HMACs made by the web gateway from this secret
+# ("TURN REST API"). The secret lives only on this VM.
+use-auth-secret
+static-auth-secret=__SECRET__
+
+fingerprint
+no-tls
+no-dtls
+no-cli
+no-multicast-peers
+no-tcp-relay
+stale-nonce=600
+
+# Limits: sessions per user, total sessions, and bandwidth per session (bytes/s)
+user-quota=12
+total-quota=60
+max-bps=250000
+
+# Never relay into private networks (stops the relay being used to reach the
+# VM's own network), except the VM itself so two relayed browsers can meet.
+denied-peer-ip=0.0.0.0-0.255.255.255
+denied-peer-ip=10.0.0.0-10.255.255.255
+denied-peer-ip=100.64.0.0-100.127.255.255
+denied-peer-ip=127.0.0.0-127.255.255.255
+denied-peer-ip=169.254.0.0-169.254.255.255
+denied-peer-ip=172.16.0.0-172.31.255.255
+denied-peer-ip=192.168.0.0-192.168.255.255
+allowed-peer-ip=__PRIVATE_IP__
+
+syslog
+simple-log

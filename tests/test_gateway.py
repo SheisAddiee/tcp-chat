@@ -250,6 +250,20 @@ class GatewayTests(unittest.IsolatedAsyncioTestCase):
                                     "preview": "https://media2.giphy.com/media/abc/100w.gif",
                                     "title": "cat", "w": 200, "h": 150}])
 
+    def test_turn_credentials(self):
+        self.assertEqual(self.gateway.ice_servers(), [{"urls": ["stun:stun.l.google.com:19302"]}])
+        g = gw.Gateway("127.0.0.1", 1, 1, media_dir=gw.Path(self.media.name),
+                       turn_host="chat.example.org", turn_secret="s3cret")
+        stun, turn = g.ice_servers()
+        self.assertEqual(stun["urls"], ["stun:chat.example.org:3478"])
+        self.assertIn("turn:chat.example.org:3478?transport=udp", turn["urls"])
+        expiry = int(turn["username"].split(":")[0])
+        self.assertAlmostEqual(expiry, gw.time.time() + 12 * 3600, delta=5)
+        import base64, hashlib, hmac
+        want = base64.b64encode(hmac.new(b"s3cret", turn["username"].encode(), hashlib.sha1).digest()).decode()
+        self.assertEqual(turn["credential"], want)
+        self.assertNotIn("s3cret", json.dumps(turn))
+
     def test_media_cleanup(self):
         d = gw.Path(self.media.name)
         old, new = d / ("a" * 32 + ".png"), d / ("b" * 32 + ".png")

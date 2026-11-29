@@ -145,6 +145,7 @@
     };
     ws.onclose = () => {
       if (state.ws !== ws) return;
+      if (call.state === "active") setCallStatus("chat server offline · call continues over UDP");
       stopPings();
       state.joined = false;
       setComposerEnabled(false);
@@ -195,6 +196,7 @@
       case "ack": return onAck(msg);
       case "reaction": return onReaction(msg);
       case "typing": return onTyping(msg);
+      case "call": return onCall(msg);
       case "system": return onSystem(msg);
       case "user_list":
         state.users = new Set(msg.users || []);
@@ -301,6 +303,7 @@
     if (msg.event === "leave" && msg.username) {
       state.users.delete(msg.username);
       stopTyping(msg.username);
+      if (call.peer === msg.username && call.state !== "idle" && call.state !== "active") endCall(`${msg.username} left the chat`);
     }
     if (msg.event === "join" || msg.event === "leave") renderPeople();
     if (msg.event === "leave" && msg.username === state.dmTarget) setDm(null);
@@ -620,6 +623,15 @@
         b.addEventListener("click", () => { setDm(name); togglePeople(false); input.focus(); });
       }
       li.appendChild(b);
+      if (name !== state.me && kind === "web" && callsSupported()) {
+        const c = el("button", "icon-btn call-btn");
+        c.type = "button";
+        c.title = `Call ${name}`;
+        c.setAttribute("aria-label", `Call ${name}`);
+        c.innerHTML = PHONE;                 // fixed markup, no user data
+        c.addEventListener("click", () => { togglePeople(false); startCall(name); });
+        li.appendChild(c);
+      }
       return li;
     }));
     const n = names.length;
@@ -758,6 +770,12 @@
         return true;
       }
       case "/users": send({ type: "users" }); return true;
+      case "/call": {
+        const who = rest[0];
+        if (!who) { sysLine("Usage: /call <user>", "err"); return true; }
+        startCall([...state.users].find((u) => u.toLowerCase() === who.toLowerCase()) || who);
+        return true;
+      }
       case "/inspect": toggleInspector(true); return true;
       case "/stats": window.open("/stats", "_blank", "noopener"); return true;
       case "/clear":
@@ -771,6 +789,7 @@
         append(el("div", "sys help",
           "/msg <user> <text>   private message\n" +
           "/users               who is online\n" +
+          "/call <user>         voice call (switch the camera on during the call)\n" +
           "/inspect             open the network inspector\n" +
           "/stats               open the live server dashboard\n" +
           "/clear               clear your screen (only for you)\n" +
@@ -1089,6 +1108,7 @@
     state.ins.open = open;
     $("inspector").hidden = !open;
     chatView.classList.toggle("inspecting", open);
+    document.body.classList.toggle("inspecting-open", open);
     $("inspector-btn").setAttribute("aria-pressed", String(open));
     if (open) { renderHops(); renderRtt(); renderCounters(); redrawFrames(); }
     if (state.joined) startPings();      // ping faster while the inspector is open
@@ -1131,7 +1151,7 @@
     row.append(
       el("span", "t", f.t.toLocaleTimeString([], { hour12: false })),
       el("span", `dir ${arrow[1]}`, arrow[0]),
-      el("span", "ty", f.obj.type + (f.dir.startsWith("gw") ? " · gateway" : "")),
+      el("span", "ty", f.obj.type + (f.obj.action ? ` · ${f.obj.action}` : "") + (f.dir.startsWith("gw") ? " · gateway" : "")),
       el("span", "b", fmtBytes(f.bytes)));
     row.addEventListener("click", () => {
       const open = li.querySelector(".detail");
@@ -1212,6 +1232,341 @@
     svg.append(area, line, label);
   }
 
+
+  // --------------------------------------------------------------- calls --
+  // Signalling (invite, accept, SDP offer/answer, ICE candidates) goes as
+  // {"type":"call"} messages through the TCP chat server. The audio and video
+  // themselves are WebRTC: RTP over UDP, browser to browser, or via the TURN
+  // relay on the VM when no direct UDP path exists.
+  const PHONE = '<svg viewBox="0 0 24 24"><path d="M5 4h4l2 5-2.5 1.5a11 11 0 0 0 5 5L15 13l5 2v4a2 2 0 0 1-2 2A16 16 0 0 1 3 6a2 2 0 0 1 2-2"/></svg>';
+  const RING_TIMEOUT_MS = 30000;
+  const call = {
+    state: "idle",       // idle | outgoing | incoming | connecting | active
+    id: null, peer: null, role: null, pc: null, local: null, camTrack: null, videoTx: null,
+    pendingIce: [], ringTimer: null, ringTone: null, statsTimer: null, clock: null,
+    started: 0, muted: false, video: false, remoteVideo: false, prev: null, everConnected: false,
+  };
+  const callEl = $("call"), remoteVideo = $("remote-video"), localVideo = $("local-video"), remoteAudio = $("remote-audio");
+
+  function callsSupported() {
+    return !!(window.RTCPeerConnection && navigator.mediaDevices && navigator.mediaDevices.getUserMedia && window.isSecureContext);
+  }
+  function sendCall(action, extra = {}) {
+    return send({ type: "call", to: call.peer, call_id: call.id, action, ...extra });
+  }
+  function setCallStatus(text) { $("call-status").textContent = text; }
+
+  function showCallUi() {
+    callEl.hidden = false;
+    callEl.className = `call-panel ${call.state === "incoming" ? "ringing" : call.state}` +
+      (call.remoteVideo || call.video ? " has-video" : "") + (call.remoteVideo ? " remote-video" : "");
+    $("call-name").textContent = call.peer;
+    const av = $("call-avatar");
+    av.textContent = String(call.peer).slice(0, 2).toUpperCase();
+    av.style.background = colorFor(call.peer);
+    $("call-accept").hidden = call.state !== "incoming";
+    $("call-mute").hidden = $("call-cam").hidden = !(call.state === "active" || call.state === "connecting");
+    $("call-end").setAttribute("aria-label", call.state === "incoming" ? "Decline call" : "End call");
+    remoteVideo.hidden = !call.remoteVideo;
+    localVideo.hidden = !call.video;
+  }
+
+  async function getMic() {
+    return navigator.mediaDevices.getUserMedia({ audio: { echoCancellation: true, noiseSuppression: true, autoGainControl: true } });
+  }
+
+  async function startCall(name) {
+    if (!callsSupported()) return toast("Calls need a modern browser on HTTPS");
+    if (call.state !== "idle") return toast("You're already in a call");
+    if (state.kinds.get(name) !== "web") return toast("Only people using the browser can take calls");
+    unlockAudio();
+    try { call.local = await getMic(); } catch { return toast("Allow the microphone to make calls"); }
+    Object.assign(call, { id: newId("k"), peer: name, role: "caller", state: "outgoing", everConnected: false });
+    setCallStatus("Calling…");
+    showCallUi();
+    startTone("ringback");
+    if (!sendCall("invite", { video: false })) return endCall("Not connected to the chat");
+    call.ringTimer = setTimeout(() => {
+      if (call.state === "outgoing") { sendCall("cancel", { reason: "no_answer" }); endCall(`${name} didn't answer`); }
+    }, RING_TIMEOUT_MS);
+  }
+
+  async function acceptCall() {
+    if (call.state !== "incoming") return;
+    stopTone();
+    clearTimeout(call.ringTimer);
+    unlockAudio();
+    try { call.local = await getMic(); } catch {
+      sendCall("decline", { reason: "no_mic" });
+      return endCall("Allow the microphone to take calls");
+    }
+    call.state = "connecting";
+    setCallStatus("Connecting…");
+    showCallUi();
+    sendCall("accept");
+  }
+
+  function hangUp() {
+    if (call.state === "idle") return;
+    const action = call.state === "incoming" ? "decline" : call.state === "outgoing" ? "cancel" : "end";
+    sendCall(action);
+    endCall(action === "decline" ? `You declined ${call.peer}'s call` : null);
+  }
+
+  async function onCall(msg) {
+    const action = msg.action;
+    if (action === "invite") {
+      if (call.state !== "idle") {
+        send({ type: "call", to: msg.from, call_id: msg.call_id, action: "busy" });
+        sysLine(`Missed call from ${msg.from} (you were on another call)`, "call-note");
+        return;
+      }
+      Object.assign(call, { id: msg.call_id, peer: msg.from, role: "callee", state: "incoming", everConnected: false });
+      setCallStatus("is calling you…");
+      showCallUi();
+      startTone("ring");
+      notify(`${msg.from} is calling`, "Voice call · TCP Chat");
+      call.ringTimer = setTimeout(() => {
+        if (call.state === "incoming") { sendCall("decline", { reason: "no_answer" }); endCall(`Missed call from ${msg.from}`); }
+      }, RING_TIMEOUT_MS);
+      return;
+    }
+    if (msg.call_id !== call.id) return;            // left over from an earlier call
+    try {
+      switch (action) {
+        case "accept":
+          if (call.role !== "caller" || call.state !== "outgoing") return;
+          stopTone();
+          clearTimeout(call.ringTimer);
+          call.state = "connecting";
+          setCallStatus("Connecting…");
+          showCallUi();
+          createPeer();
+          call.local.getAudioTracks().forEach((t) => call.pc.addTrack(t, call.local));
+          call.videoTx = call.pc.addTransceiver("video", { direction: "sendrecv" });
+          await call.pc.setLocalDescription(await call.pc.createOffer());
+          sendCall("offer", { sdp: call.pc.localDescription.toJSON() });
+          return;
+        case "offer":
+          if (call.role !== "callee") return;
+          createPeer();
+          await call.pc.setRemoteDescription(msg.sdp);
+          call.local.getAudioTracks().forEach((t) => call.pc.addTrack(t, call.local));
+          call.videoTx = call.pc.getTransceivers().find((t) => t.receiver.track && t.receiver.track.kind === "video");
+          if (call.videoTx) call.videoTx.direction = "sendrecv";
+          await call.pc.setLocalDescription(await call.pc.createAnswer());
+          sendCall("answer", { sdp: call.pc.localDescription.toJSON() });
+          await flushIce();
+          return;
+        case "answer":
+          await call.pc.setRemoteDescription(msg.sdp);
+          await flushIce();
+          return;
+        case "ice":
+          if (call.pc && call.pc.remoteDescription) await call.pc.addIceCandidate(msg.candidate);
+          else call.pendingIce.push(msg.candidate);
+          return;
+        case "media":
+          call.remoteVideo = !!msg.video;
+          showCallUi();
+          return;
+        case "decline": return endCall(msg.reason === "no_answer" ? `${call.peer} didn't answer` : `${call.peer} declined the call`);
+        case "busy": return endCall(`${call.peer} is on another call`);
+        case "cancel": return endCall(call.state === "incoming" ? `Missed call from ${call.peer}` : null);
+        case "end": return endCall(null);
+        case "unavailable":
+          return endCall(msg.reason === "not_web" ? `${call.peer} is on the terminal client and can't take calls` : `${call.peer} is offline`);
+      }
+    } catch (err) {
+      sendCall("end", { reason: "error" });
+      endCall(`Call failed: ${err.message || err}`);
+    }
+  }
+
+  async function flushIce() {
+    const list = call.pendingIce.splice(0);
+    for (const c of list) { try { await call.pc.addIceCandidate(c); } catch { /* ignore stale candidates */ } }
+  }
+
+  function createPeer() {
+    const servers = (state.info && state.info.ice_servers) || [{ urls: ["stun:stun.l.google.com:19302"] }];
+    const pc = new RTCPeerConnection({ iceServers: servers });
+    call.pc = pc;
+    pc.onicecandidate = (e) => { if (e.candidate) sendCall("ice", { candidate: e.candidate.toJSON() }); };
+    pc.ontrack = (e) => {
+      const stream = e.streams[0] || new MediaStream([e.track]);
+      if (e.track.kind === "audio") {
+        remoteAudio.srcObject = stream;
+        remoteAudio.play().catch(() => toast("Tap anywhere to hear the call"));
+      } else {
+        remoteVideo.srcObject = new MediaStream([e.track]);
+      }
+    };
+    pc.onconnectionstatechange = () => {
+      const st = pc.connectionState;
+      if (st === "connected") {
+        if (!call.everConnected) {
+          call.everConnected = true;
+          call.started = Date.now();
+          call.clock = setInterval(() => setCallStatus(fmtDur((Date.now() - call.started) / 1000) +
+            (state.joined ? "" : " · chat server offline, call still on UDP")), 1000);
+          call.statsTimer = setInterval(readCallStats, 1000);
+          sysLine(`📞 Call with ${call.peer} connected`, "call-note");
+        }
+        call.state = "active";
+        setCallStatus(fmtDur((Date.now() - call.started) / 1000));
+        showCallUi();
+      } else if (st === "disconnected") {
+        setCallStatus("Reconnecting…");
+      } else if (st === "failed") {
+        sendCall("end", { reason: "failed" });
+        endCall(call.everConnected ? "Call dropped: the connection was lost"
+          : "Couldn't connect the call: no UDP path between you (the relay may be blocked)");
+      }
+    };
+  }
+
+  async function toggleCamera() {
+    if (!call.pc || !call.videoTx) return;
+    const btn = $("call-cam");
+    if (!call.video) {
+      try {
+        const cam = await navigator.mediaDevices.getUserMedia({ video: { width: { ideal: 640 }, height: { ideal: 480 }, facingMode: "user" } });
+        call.camTrack = cam.getVideoTracks()[0];
+      } catch { return toast("Allow the camera to turn video on"); }
+      await call.videoTx.sender.replaceTrack(call.camTrack);   // no renegotiation needed
+      localVideo.srcObject = new MediaStream([call.camTrack]);
+      call.video = true;
+    } else {
+      await call.videoTx.sender.replaceTrack(null);
+      if (call.camTrack) call.camTrack.stop();
+      call.camTrack = null;
+      call.video = false;
+    }
+    btn.setAttribute("aria-pressed", String(call.video));
+    btn.setAttribute("aria-label", call.video ? "Turn camera off" : "Turn camera on");
+    sendCall("media", { video: call.video });
+    showCallUi();
+  }
+
+  function toggleMute() {
+    if (!call.local) return;
+    call.muted = !call.muted;
+    call.local.getAudioTracks().forEach((t) => { t.enabled = !call.muted; });
+    $("call-mute").setAttribute("aria-pressed", String(call.muted));
+    $("call-mute").setAttribute("aria-label", call.muted ? "Unmute microphone" : "Mute microphone");
+  }
+
+  function endCall(note) {
+    const peer = call.peer, secs = call.everConnected ? (Date.now() - call.started) / 1000 : 0;
+    stopTone();
+    clearTimeout(call.ringTimer);
+    clearInterval(call.statsTimer);
+    clearInterval(call.clock);
+    if (call.pc) { try { call.pc.close(); } catch { /* already closed */ } }
+    [call.local, call.camTrack && new MediaStream([call.camTrack])].forEach((s) => s && s.getTracks().forEach((t) => t.stop()));
+    remoteAudio.srcObject = null;
+    remoteVideo.srcObject = null;
+    localVideo.srcObject = null;
+    Object.assign(call, {
+      state: "idle", id: null, peer: null, role: null, pc: null, local: null, camTrack: null, videoTx: null,
+      pendingIce: [], muted: false, video: false, remoteVideo: false, prev: null, everConnected: false,
+    });
+    $("call-mute").setAttribute("aria-pressed", "false");
+    $("call-cam").setAttribute("aria-pressed", "false");
+    $("call-net").replaceChildren();
+    callEl.hidden = true;
+    $("ins-call").hidden = true;
+    if (secs) sysLine(`📞 Call with ${peer} ended · ${fmtDur(secs)}`, "call-note");
+    else if (note) sysLine(note, "call-note");
+  }
+
+  // Live numbers from the browser's WebRTC engine, once a second.
+  async function readCallStats() {
+    if (!call.pc) return;
+    const report = await call.pc.getStats();
+    let pairId = null, pair = null;
+    const inbound = {}, outbound = {};
+    report.forEach((r) => {
+      if (r.type === "transport" && r.selectedCandidatePairId) pairId = r.selectedCandidatePairId;
+      if (r.type === "candidate-pair" && (r.selected || (r.nominated && r.state === "succeeded")) && !pair) pair = r;
+      if (r.type === "inbound-rtp") inbound[r.kind] = r;
+      if (r.type === "outbound-rtp") outbound[r.kind] = r;
+    });
+    if (pairId) pair = report.get(pairId) || pair;
+    if (!pair) return;
+    const local = report.get(pair.localCandidateId) || {}, remote = report.get(pair.remoteCandidateId) || {};
+    const relayed = local.candidateType === "relay" || remote.candidateType === "relay";
+    const a = inbound.audio || {}, v = inbound.video || {}, out = outbound.audio || {};
+    const now = performance.now();
+    const prev = call.prev || { t: now - 1000, recv: a.packetsReceived || 0, lost: a.packetsLost || 0, bytes: 0, sent: out.packetsSent || 0 };
+    const dt = Math.max(0.2, (now - prev.t) / 1000);
+    const bytesNow = (a.bytesReceived || 0) + (v.bytesReceived || 0);
+    const recvD = (a.packetsReceived || 0) - prev.recv, lostD = Math.max(0, (a.packetsLost || 0) - prev.lost);
+    const loss = recvD + lostD > 0 ? (lostD / (recvD + lostD)) * 100 : 0;
+    const kbps = Math.max(0, ((bytesNow - prev.bytes) * 8) / 1000 / dt);
+    call.prev = { t: now, recv: a.packetsReceived || 0, lost: a.packetsLost || 0, bytes: bytesNow, sent: out.packetsSent || 0 };
+    const rtt = pair.currentRoundTripTime !== undefined ? Math.round(pair.currentRoundTripTime * 1000) : null;
+    const jitter = a.jitter !== undefined ? Math.round(a.jitter * 1000) : null;
+    const transport = (local.protocol || "udp").toUpperCase();
+    const path = relayed ? `relay (TURN${local.relayProtocol ? " via " + local.relayProtocol.toUpperCase() : ""})` : "direct, browser to browser";
+
+    const net = $("call-net");
+    net.replaceChildren(
+      el("span", relayed ? "warn" : "good", `${transport} · ${relayed ? "via relay" : "direct"}`),
+      document.createTextNode(` · ${rtt ?? "–"} ms · loss ${loss.toFixed(1)}% · ${Math.round(kbps)} kbps`));
+
+    $("ins-call").hidden = false;
+    $("ins-call-peer").textContent = `with ${call.peer}`;
+    const cells = [
+      ["Transport", `${transport} (RTP)`],
+      ["Path", path],
+      ["Your side", local.candidateType ? `${local.candidateType} candidate` : "–"],
+      ["Their side", remote.candidateType ? `${remote.candidateType} candidate` : "–"],
+      ["Round trip", rtt !== null ? `${rtt} ms` : "–"],
+      ["Jitter", jitter !== null ? `${jitter} ms` : "–"],
+      ["Packet loss", `${loss.toFixed(1)}% (${a.packetsLost || 0} total)`],
+      ["Packets/s in · out", `${Math.round(recvD / dt)} · ${Math.round(((out.packetsSent || 0) - prev.sent) / dt)}`],
+      ["Bitrate in", `${Math.round(kbps)} kbps`],
+      ["Video in", v.frameWidth ? `${v.frameWidth}×${v.frameHeight} @ ${Math.round(v.framesPerSecond || 0)} fps` : "off"],
+    ];
+    $("ins-call-grid").replaceChildren(...cells.map(([k, val]) => {
+      const d = el("div");
+      d.append(el("span", "", k), el("strong", "", val));
+      return d;
+    }));
+  }
+
+  // Ring tones made with Web Audio (no sound files).
+  function startTone(kind) {
+    stopTone();
+    const play = () => {
+      const ctx = state.audioCtx;
+      if (!ctx || ctx.state !== "running") return;
+      const t = ctx.currentTime;
+      const notes = kind === "ring" ? [[660, 0], [880, 0.18], [660, 0.5], [880, 0.68]] : [[440, 0], [480, 0]];
+      notes.forEach(([f, d]) => {
+        const o = ctx.createOscillator(), g = ctx.createGain();
+        o.frequency.value = f;
+        g.gain.setValueAtTime(0.0001, t + d);
+        g.gain.exponentialRampToValueAtTime(kind === "ring" ? 0.12 : 0.04, t + d + 0.02);
+        g.gain.exponentialRampToValueAtTime(0.0001, t + d + (kind === "ring" ? 0.16 : 1.2));
+        o.connect(g).connect(ctx.destination);
+        o.start(t + d);
+        o.stop(t + d + 1.3);
+      });
+    };
+    play();
+    call.ringTone = setInterval(play, kind === "ring" ? 2000 : 3000);
+  }
+  function stopTone() { clearInterval(call.ringTone); call.ringTone = null; }
+
+  $("call-accept").addEventListener("click", acceptCall);
+  $("call-end").addEventListener("click", hangUp);
+  $("call-mute").addEventListener("click", toggleMute);
+  $("call-cam").addEventListener("click", toggleCamera);
+  window.addEventListener("beforeunload", () => { if (call.state !== "idle") sendCall(call.state === "incoming" ? "decline" : "end"); });
+
   // --------------------------------------------------------------- leave --
   function leave() {
     state.leaving = true;
@@ -1224,6 +1579,7 @@
     clearTimeout(state.retryTimer);
     stopPings();
     if (rec.media) stopRecording(false);
+    if (call.state !== "idle") hangUp();
     if (state.ws && state.ws.readyState <= WebSocket.OPEN) state.ws.close();
     toggleInspector(false);
     chatView.hidden = true;

@@ -68,6 +68,31 @@ else
   echo "WEB_ALLOWED_ORIGINS=https://$DOMAIN" >> "$APP_DIR/.env"
 fi
 
+step "Setting up calls: coturn STUN/TURN relay on port 3478"
+apt-get install -y coturn openssl
+if ! grep -q '^TURN_SECRET=..*' "$APP_DIR/.env"; then
+  sed -i '/^TURN_SECRET=/d' "$APP_DIR/.env"
+  echo "TURN_SECRET=$(openssl rand -hex 32)" >> "$APP_DIR/.env"
+fi
+if grep -q '^TURN_HOST=' "$APP_DIR/.env"; then
+  sed -i "s|^TURN_HOST=.*|TURN_HOST=$DOMAIN|" "$APP_DIR/.env"
+else
+  echo "TURN_HOST=$DOMAIN" >> "$APP_DIR/.env"
+fi
+TURN_SECRET=$(grep '^TURN_SECRET=' "$APP_DIR/.env" | cut -d= -f2-)
+PUBLIC_IP=$(getent ahostsv4 "$DOMAIN" | awk 'NR==1{print $1}')
+[ -n "$PUBLIC_IP" ] || PUBLIC_IP=$(curl -4 -fsS --max-time 5 https://ifconfig.me || true)
+PRIVATE_IP=$(hostname -I | awk '{print $1}')
+echo "   public IP $PUBLIC_IP, private IP $PRIVATE_IP"
+sed -e "s|__PUBLIC_IP__|$PUBLIC_IP|" -e "s|__PRIVATE_IP__|$PRIVATE_IP|g" \
+    -e "s|__DOMAIN__|$DOMAIN|" -e "s|__SECRET__|$TURN_SECRET|" \
+    deploy/turnserver.conf.template > /etc/turnserver.conf
+chown root:turnserver /etc/turnserver.conf 2>/dev/null || true
+chmod 640 /etc/turnserver.conf
+[ -f /etc/default/coturn ] && sed -i 's/^#\?TURNSERVER_ENABLED=.*/TURNSERVER_ENABLED=1/' /etc/default/coturn
+systemctl enable coturn
+systemctl restart coturn
+
 step "Python environment for the gateway"
 [ -x "$APP_DIR/venv/bin/python" ] || python3 -m venv "$APP_DIR/venv"
 "$APP_DIR/venv/bin/pip" install --quiet --upgrade pip
@@ -105,11 +130,13 @@ if command -v ufw >/dev/null && ufw status | grep -q "Status: active"; then
   ufw allow 80/tcp
   ufw allow 443/tcp
   ufw allow 5000/tcp
+  ufw allow 3478
+  ufw allow 49160:49200/udp
 fi
 
 step "Checking"
 sleep 2
-systemctl --no-pager --lines=0 status chat-server chat-gateway caddy | grep -E "●|Active:"
+systemctl --no-pager --lines=0 status chat-server chat-gateway caddy coturn | grep -E "●|Active:"
 curl -fsS http://127.0.0.1:8080/healthz >/dev/null && echo "   Gateway OK"
 echo "   Waiting for the HTTPS certificate (can take up to a minute)..."
 for i in $(seq 1 12); do
@@ -131,3 +158,6 @@ echo "Done."
 echo "  Browser chat : https://$DOMAIN"
 echo "  Terminal     : python client.py --host $DOMAIN --port 5000"
 echo "  Logs         : sudo journalctl -u chat-server -u chat-gateway -f"
+echo
+echo "For calls, the Azure network security group must also allow:"
+echo "  UDP 3478, TCP 3478 and UDP 49160-49200 (see docs/PUBLISHING.md, step 6c)"

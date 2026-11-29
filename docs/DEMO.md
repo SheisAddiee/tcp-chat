@@ -1,4 +1,4 @@
-# Demo script (about 7 minutes)
+# Demo script (about 8–9 minutes)
 
 A walk-through for showing the project, with what to point at and the networking idea each part
 shows. Replace `tcpchat-ade.duckdns.org` with your own address.
@@ -67,6 +67,26 @@ is a binary frame marked 'gateway', and only the short link goes over TCP. A 2 M
 inside the TCP stream would block every message queued behind it on that connection
 (head-of-line blocking), and the 16 KB frame limit protects the server's memory."
 
+## 3b. A call over UDP (1–2 min)
+
+1. On the laptop, open the inspector (**</>**), then tap the phone icon next to `ada`. Answer on
+   the phone. Turn the camera on from either side.
+2. Point at **Call over UDP** in the inspector: transport UDP (RTP), path direct or via relay,
+   round trip, jitter, packet loss, packets per second.
+
+   **Say:** "The chat runs on TCP, but the call runs on UDP. The frames list shows the `call ·
+   offer`, `answer` and `ice` messages: that's the set-up, sent over TCP through my server. The
+   voice itself never touches my server. It's RTP packets over UDP, straight between the two
+   browsers, or through the TURN relay on the VM when the mobile network won't allow that."
+3. **Say:** "Look at packet loss. With UDP, a lost packet is gone, and the audio skips 20 ms and
+   carries on. Over TCP, one lost segment would stall everything behind it until it's resent:
+   head-of-line blocking, the same thing we measured in Experiment 2. That's why real-time voice
+   uses UDP."
+4. **The best moment (optional):** while the call is running, restart the chat server on the VM
+   (`sudo systemctl restart chat-server`). The chat shows "Reconnecting…", but **the call keeps
+   going**: the call panel says "chat server offline, call still on UDP". The TCP connection
+   dropped; the UDP media flow didn't depend on it.
+
 ## 4. Live dashboard (1 min)
 
 Switch to the `/stats` tab. Point at online now (browser vs terminal), messages per minute, bytes
@@ -93,4 +113,5 @@ The browser retries 1, 2, 4… seconds apart instead of hammering the server."
 | Mic button does nothing | The page must be on `https://`; check the browser's mic permission |
 | Voice note won't play on an iPhone | Rare format mismatch (Chrome records WebM, Safari records MP4); play it on the laptop |
 | Phone can't connect | Switch the phone between Wi-Fi and mobile data; check `/healthz` |
-| Everything is down | `sudo systemctl restart chat-server chat-gateway caddy` |
+| Call rings but never connects | Check the Azure rule for 3478 and 49160–49200 (PUBLISHING.md 6c); try both devices on Wi-Fi |
+| Everything is down | `sudo systemctl restart chat-server chat-gateway caddy coturn` |
