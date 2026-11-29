@@ -20,20 +20,150 @@ The full write-up, with all measurements, packet captures and analysis, is in th
 
 | | |
 |---|---|
-| Address | `102.37.218.84` |
-| Port / protocol | `5000` / TCP |
-| Connect | `python client.py --host 102.37.218.84 --port 5000 --username <name>` |
+| Browser chat | **https://dessy-tcpchat.duckdns.org** (same room, over HTTPS) |
+| Live stats | https://dessy-tcpchat.duckdns.org/stats |
+| Terminal client | `python client.py --host dessy-tcpchat.duckdns.org --username <name>` |
+| Windows client | [Latest release](https://github.com/SheisAddiee/tcp-chat/releases/latest) (`tcp-chat.exe`, just double-click) |
+| Address | `102.37.218.84` (DuckDNS name `dessy-tcpchat.duckdns.org`) |
+| Ports | `5000` TCP chat · `443` HTTPS for the browser · `80` only for the certificate and redirect |
 | Cloud | Microsoft Azure, South Africa North (Johannesburg) |
 | VM | `tcp-chat-vm`, Standard_B2ats_v2 (2 vCPU, 1 GiB RAM), Ubuntu Server 24.04 LTS |
-| Browser chat | `https://dessy-tcpchat.duckdns.org` (same room, over HTTPS) |
-| Windows client | [Latest release](https://github.com/SheisAddiee/tcp-chat/releases/latest) |
 
-Port 5000 is the raw TCP service from the assignment; use the client program for it. The browser
-chat goes through a small WebSocket gateway that opens a normal TCP connection to the same server
-for each browser tab, so browser and terminal users see each other. How it's set up is in
-[docs/PUBLISHING.md](docs/PUBLISHING.md).
+Port 5000 is the raw TCP service from the assignment. The browser chat goes through a small
+WebSocket gateway that opens a normal TCP connection to the same server for each browser tab, so
+browser and terminal users are in the same room. The next section explains how.
 
 The version submitted for CSC 423 is tagged `csc423-submission`.
+
+## The live chat: how it works
+
+![Chat on a laptop](docs/images/chat-desktop.webp)
+
+### What people can do
+
+| Feature | How |
+|---|---|
+| Chat in one public room | Open the site, pick a username, type. Enter sends, Shift+Enter adds a new line |
+| Private messages | Tap a name in the people list (or `/msg <user> <text>`). Only that person sees it |
+| Reply to a message | Hover a message (tap it on a phone) → **Reply**. The reply shows a quote of the original |
+| React | Hover or tap → 👍 ❤️ 😂 😮 🎉 👀. Tap a reaction again to remove yours |
+| Voice notes | Tap the mic, speak (up to 2 minutes), tap send. Others see a waveform and press play |
+| Pictures and GIFs | Picture button, paste, or drag a file in. Big photos are shrunk to 1600 px first |
+| GIF search | **GIF** button (powered by Giphy) |
+| Typing indicator | "ada is typing…" under the messages, and next to the name in the people list |
+| Delivery ticks | 🕓 sending → ✓ the server has it → ✓✓ handed to the other people online (hover for the count) |
+| Mentions | `@name` highlights the message for that person and plays a sound |
+| Recent history | New arrivals see the last 50 public messages |
+| Network inspector | The **</>** button: connection path, live round-trip time, and every frame on the wire |
+| Live stats | The chart button, or `/stats`: online users, messages per minute, bytes, joins and leaves |
+| Themes | Light or dark (sun/moon button); follows the device setting the first time |
+| Terminal and `.exe` users | Same room over raw TCP. They see replies, reactions and links to voice notes and pictures as text |
+
+Commands in the browser: `/help`, `/msg <user> <text>`, `/users`, `/inspect`, `/stats`, `/clear`, `/quit`.
+Commands in the terminal client: `/msg <user> <text>`, `/users`, `/quit`.
+
+<p>
+<img src="docs/images/chat-mobile.webp" alt="Chat on a phone, light theme" width="260">
+<img src="docs/images/network-inspector.webp" alt="Network inspector showing frames" width="560">
+</p>
+
+### The path a message takes
+
+```mermaid
+flowchart LR
+    B1["Browser<br/>(phone or laptop)"] -- "HTTPS + WebSocket (wss)<br/>port 443, TLS" --> CAD
+    T1["Terminal client / tcp-chat.exe"] -- "raw TCP, port 5000<br/>newline-delimited JSON" --> SRV
+    subgraph VM["Azure VM · dessy-tcpchat.duckdns.org"]
+      CAD["Caddy<br/>Let's Encrypt certificate<br/>ends TLS"] -- "WebSocket on 127.0.0.1:8080" --> GW
+      GW["web/gateway.py<br/>one TCP connection per browser tab<br/>stores voice notes and pictures"] -- "TCP 127.0.0.1:ephemeral → 127.0.0.1:5000<br/>same JSON lines as the terminal" --> SRV
+      SRV["server.py :5000<br/>usernames, routing, rate limits,<br/>history, reactions, stats"]
+      GW --- MED[("media/<br/>kept 7 days")]
+    end
+```
+
+1. **Your browser** opens one secure WebSocket to `wss://dessy-tcpchat.duckdns.org/ws`. Browsers
+   can't open raw TCP sockets, which is why the gateway exists.
+2. **Caddy** holds the HTTPS certificate (free from Let's Encrypt, renewed automatically). It
+   decrypts the traffic and passes the WebSocket on to the gateway on the same machine.
+3. **The gateway** opens an ordinary TCP connection to `server.py` for each tab. It turns each
+   WebSocket message into one JSON line ending in `\n`, and each line from the server back into a
+   WebSocket message. It doesn't make any chat decisions.
+4. **The server** handles the gateway's connections exactly like terminal clients: it checks the
+   username, applies the rate limit, and queues the message for everyone else.
+5. **Terminal users** skip steps 1–3 and connect straight to port 5000.
+
+### One message, frame by frame
+
+This is what the network inspector shows when `nas` sends "hello" while `ada` (browser) and
+`term_user` (terminal) are online:
+
+```mermaid
+sequenceDiagram
+    participant N as nas (browser)
+    participant G as Gateway
+    participant S as server.py :5000
+    participant A as ada (browser)
+    participant T as term_user (terminal)
+    N->>G: {"type":"typing"}  (while typing, max 1 per 1.5 s)
+    G->>S: same line + \n
+    S->>A: {"type":"typing","from":"nas"}
+    S->>T: (typing notice, which the terminal client ignores)
+    N->>G: {"type":"message","text":"hello","cid":"c1"}
+    G->>S: same line + \n
+    S->>A: {"type":"message","from":"nas","text":"hello","mid":42,"cid":"c1",...}
+    S->>T: same message (prints "[12:01] nas: hello")
+    S->>N: same message (echo, so nas sees ✓)
+    S->>N: {"type":"ack","cid":"c1","mid":42,"delivered_to":2}  (✓✓)
+```
+
+- `cid` is a random id the browser picks, so it can match the echo to the bubble it already drew.
+- `mid` is the server's id for the message. Reactions (`react`) and replies (`reply_to`) refer to it.
+- `delivered_to` counts how many other connections the server handed the message to. TCP's own
+  ACKs can't tell the browser this, because they only confirm bytes reached the server's kernel.
+- Terminal clients don't send a `cid`, so they get no `ack`. The original assignment protocol
+  works unchanged.
+
+### Voice notes and pictures
+
+Files never travel through the TCP chat server:
+
+```mermaid
+sequenceDiagram
+    participant N as nas (browser)
+    participant G as Gateway
+    participant S as server.py
+    participant A as ada (browser)
+    N->>G: binary WebSocket frame: header + file bytes
+    Note over G: checks the real type from the first bytes<br/>(WebM/OGG/MP4 audio, PNG/JPEG/WebP/GIF)<br/>max 3 MB, 20 uploads per 10 min per IP
+    G-->>N: {"type":"upload_ok","url":"/media/3f2a….webm"}
+    N->>G: {"type":"message","attachment":{"kind":"voice","url":"/media/3f2a….webm",...}}
+    G->>S: one JSON line (a few hundred bytes)
+    S->>A: message with the link
+    A->>G: GET /media/3f2a….webm (byte ranges, so it also plays on iPhones)
+```
+
+A 2 MB voice note inside the TCP stream would hold up every message queued behind it on that
+connection (head-of-line blocking), and the server's 16 KB frame limit protects its memory. So only
+the link is chatted, the way real chat apps keep media on a separate store. Files are deleted
+after 7 days.
+
+### The stats dashboard
+
+![Live stats dashboard](docs/images/stats-dashboard.webp)
+
+Every 3 seconds the page asks the gateway for `/stats.json`. The gateway opens a short TCP
+connection to the server, sends one line, `{"type":"stats"}`, reads one line back, and the server
+closes the connection. The numbers live only in memory and contain no IP addresses.
+
+### What is stored, and for how long
+
+| Data | Where | How long |
+|---|---|---|
+| Public messages | Server memory (last 50) | Until the server restarts |
+| Private messages | Nowhere; passed straight to the recipient | Not kept |
+| Voice notes, pictures | `/opt/tcp-chat/media` on the VM | 7 days (or sooner if the folder passes 500 MB) |
+| Usernames, IP addresses | Server log (journald), for joins and disconnects | Until the log rotates |
+| Stats counters | Server memory | Until the server restarts |
 
 ## Project layout
 
@@ -208,14 +338,15 @@ In every case the server removes the user, closes the socket and tells the remai
 
 ```mermaid
 flowchart LR
-    A["Client 1<br/>laptop<br/>src port: ephemeral"] -- "TCP → 102.37.218.84:5000" --> PIP
-    B["Client 2<br/>src port: ephemeral"] -- "TCP → 102.37.218.84:5000" --> PIP
+    A["Terminal client<br/>src port: ephemeral"] -- "TCP → 102.37.218.84:5000" --> PIP
+    B["Browser"] -- "HTTPS 443 → dessy-tcpchat.duckdns.org" --> PIP
+    DNS["DuckDNS<br/>dessy-tcpchat.duckdns.org → 102.37.218.84"] -. "name lookup" .-> B
     ADM["Admin laptop"] -. "SSH TCP 22 (key login only)" .-> PIP
     subgraph AZ["Azure free account · resource group csc423-tcp-chat · South Africa North"]
       PIP["Public IP 102.37.218.84 (Standard)<br/>translated to the VM's private IP 10.0.0.4"] --> NSG
       subgraph VNET["Virtual network → subnet"]
-        NSG["Network security group<br/>allow TCP 5000 from Any<br/>allow TCP 22 from Any (key-only SSH)<br/>DenyAllInBound (default)"] --> VM
-        VM["tcp-chat-vm · Standard_B2ats_v2 · Ubuntu 24.04<br/>systemd: chat-server (user 'chat')<br/>server.py listening 0.0.0.0:5000"]
+        NSG["Network security group<br/>allow TCP 5000, 80, 443 from Any<br/>allow TCP 22 from Any (key-only SSH)<br/>DenyAllInBound (default)"] --> VM
+        VM["tcp-chat-vm · Standard_B2ats_v2 · Ubuntu 24.04<br/>systemd: chat-server, chat-gateway, caddy<br/>server.py on 0.0.0.0:5000 · gateway on 127.0.0.1:8080"]
       end
     end
 ```
@@ -308,6 +439,10 @@ icacls .\<your-key>.pem /grant:r "$($env:USERNAME):(R)"
 
 ## Demo preparation
 
+To present the live chat (browser, phone, terminal, network inspector and stats), follow the
+7-minute script in [docs/DEMO.md](docs/DEMO.md). The notes below are for questions about the TCP
+server itself.
+
 **Change the listening port live** (e.g. to 6001):
 ```bash
 sudo sed -i 's/^CHAT_PORT=.*/CHAT_PORT=6001/' /opt/tcp-chat/.env
@@ -334,22 +469,27 @@ Then edit the NSG rule (VM → Networking → `allow-chat-5000` or the port 5000
 
 | Area | What was done |
 |---|---|
-| Open ports | TCP 5000 (chat) and SSH 22 are open; all other inbound traffic is blocked by the NSG. SSH is open to any address because the laptop's public IP kept changing on the mobile network (102.91.78.106, later 102.91.101.251), and a single-IP rule would have locked us out. |
+| Open ports | TCP 5000 (chat), 80/443 (browser chat via Caddy) and SSH 22 are open; all other inbound traffic is blocked by the NSG. The gateway itself listens only on 127.0.0.1. SSH is open to any address because the laptop's public IP kept changing on the mobile network (102.91.78.106, later 102.91.101.251), and a single-IP rule would have locked us out. |
 | Login | SSH key authentication only; no password login |
 | Secrets | No passwords, keys or tokens in the code or this repository. Settings come from environment variables (`.env`, git-ignored; `.env.example` holds only non-secret defaults). The SSH key is kept outside the project folder, and `*.pem` / `*.key` are git-ignored. |
 | Process isolation | The server runs as an unprivileged `chat` user with systemd hardening (`ProtectSystem=strict`, `NoNewPrivileges`) |
 | Input handling | Size limits, JSON validation, username rules, rate limiting, 10-second join timeout, maximum client count |
-| Logging | Connections, joins, rejections, malformed input and disconnect reasons, with client IP:port (journald) |
+| Logging | Connections, joins, rejections, malformed input and disconnect reasons, with client IP:port (journald). Message text is not logged |
+| Browser path | HTTPS with a Let's Encrypt certificate (Caddy). The WebSocket only accepts pages from this domain (origin check). Content-Security-Policy blocks outside scripts; messages are always shown as plain text |
+| Abuse limits | 20 messages per 10 s per connection, 5 connections per IP address, a blocklist (`CHAT_BLOCKED_IPS`), at most 100 users |
+| Uploads | File type checked from the file's bytes (never the name), no SVG, 3 MB cap, 20 uploads per 10 minutes per IP, random file names, deleted after 7 days |
+| API keys | The Giphy key and DuckDNS token live only on the VM (`/opt/tcp-chat/.env`, `/etc/duckdns.env`), never in this repository |
 
-**TLS was not used**, so chat traffic is readable on the network. This was deliberate: the assignment is about observing TCP, and with TLS the captures would show only encrypted records. Only test messages were sent. For real use, both ends would wrap their sockets with Python's `ssl` module (TLS over TCP), with a certificate for a domain name.
+**The terminal connection on port 5000 is not encrypted.** This was deliberate for the assignment: it's about observing TCP, and with TLS the captures would show only encrypted records. The browser chat added later does use TLS (HTTPS), ending at Caddy on the VM. To encrypt the terminal client too, both ends would wrap their sockets with Python's `ssl` module, using the same certificate.
 
 ## Limitations and future work
 
-- No TLS encryption (see Security)
+- The terminal client's TCP connection is not encrypted (the browser path is)
 - SSH is reachable from any address; a fixed admin IP would be safer
-- No accounts or passwords (usernames only)
-- No message history; messages sent while a user is offline are not stored
-- No delivery receipts: TCP confirms bytes reached the server's kernel, not that the other user read them
+- No accounts or passwords (usernames only), so anyone can use any free name
+- History is only the last 50 public messages, in memory; a restart clears it
+- Ticks show the server handed a message to other connections, not that someone read it
+- Moderation is basic: block an IP address or delete a media file by hand
 - Single server, no load balancer or failover
 - One reader and one writer thread per client suits a class-sized chat; thousands of users would need `asyncio`/`selectors`
-- Browser UI through a WebSocket gateway (WebSocket starts as an HTTP request, then upgrades the same TCP connection)
+- Future work: accounts, saved history in a database, read receipts, encrypted terminal connections, and rooms besides `#general`
