@@ -25,7 +25,7 @@ The full write-up, with all measurements, packet captures and analysis, is in th
 | Connect | `python client.py --host 102.37.218.84 --port 5000 --username <name>` |
 | Cloud | Microsoft Azure, South Africa North (Johannesburg) |
 | VM | `tcp-chat-vm`, Standard_B2ats_v2 (2 vCPU, 1 GiB RAM), Ubuntu Server 24.04 LTS |
-| Browser chat | `https://YOUR-NAME.duckdns.org` (same room, over HTTPS) |
+| Browser chat | `https://dessy-tcpchat.duckdns.org` (same room, over HTTPS) |
 | Windows client | [Latest release](https://github.com/SheisAddiee/tcp-chat/releases/latest) |
 
 Port 5000 is the raw TCP service from the assignment; use the client program for it. The browser
