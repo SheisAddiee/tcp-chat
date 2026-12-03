@@ -59,6 +59,8 @@ class ChatClient:
             self.sock = socket.create_connection((self.host, self.port), timeout=10)
         except OSError as exc:
             print(f"Could not connect to {self.host}:{self.port}: {exc}")
+            print("Check: is server.py running on that computer, are both devices on the same\n"
+                  "Wi-Fi, and has its firewall allowed port", self.port, "(see docs/LAN_DEMO.md)?")
             return False
         self.sock.settimeout(None)
         local = self.sock.getsockname()
@@ -232,6 +234,12 @@ def main() -> None:
             host = entered or DEFAULT_HOST
         else:
             host = DEFAULT_HOST
+    if host in ("0.0.0.0", ""):
+        # 0.0.0.0 is what a SERVER listens on ("every adapter"); you can't connect to it.
+        print("0.0.0.0 is a listening address, not a place to connect to.\n"
+              "Use the server computer's IP (e.g. 192.168.1.23), or 127.0.0.1 on the same machine.")
+        pause_before_exit()
+        return
     username = args.username or input("Username (2-20 letters, digits or _): ").strip()
     ChatClient(host, args.port, username).run()
 

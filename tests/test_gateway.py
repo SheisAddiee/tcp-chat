@@ -79,6 +79,61 @@ class GatewayTests(unittest.IsolatedAsyncioTestCase):
         await a.close()
         await b.close()
 
+    async def test_version_endpoint(self):
+        def fetch():
+            opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+            with opener.open(f"http://{self.base}/version.json", timeout=3) as resp:
+                return resp.status, json.loads(resp.read())
+        status, body = await asyncio.to_thread(fetch)
+        self.assertEqual(status, 200)
+        self.assertIn("version", body)            # "dev" locally; the commit id on the server
+
+    async def test_server_learns_the_browser_device_ip(self):
+        ws = await connect(f"ws://{self.base}/ws")
+        await ws.recv()                                   # gateway_info
+        # a browser trying to pretend to be another device is overwritten
+        await ws.send(json.dumps({"type": "join", "username": "phone", "client": "web", "via": "6.6.6.6"}))
+        self.assertEqual(json.loads(await ws.recv())["type"], "join_ok")
+        self.assertEqual(self.chat.clients["phone"].via, "127.0.0.1")
+        await ws.close()
+
+    async def test_lan_mode_phone_and_laptop_chat(self):
+        ips = gw.lan_addresses()
+        if not ips:
+            self.skipTest("no network adapter with an IPv4 address")
+        lan = await serve(self.gateway.handle, "0.0.0.0", 0, process_request=self.gateway.process_request)
+        try:
+            port = lan.sockets[0].getsockname()[1]
+            opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))   # direct, like a phone
+
+            def fetch():
+                with opener.open(f"http://{ips[0]}:{port}/", timeout=3) as resp:
+                    return resp.read()
+            self.assertIn(b"<html", (await asyncio.to_thread(fetch)).lower())
+            try:   # websockets 15+ would route through an HTTP proxy if one is configured; a phone has none
+                phone = await connect(f"ws://{ips[0]}:{port}/ws", proxy=None)
+            except TypeError:                                 # websockets 13-14: no proxy support
+                phone = await connect(f"ws://{ips[0]}:{port}/ws")
+            info = json.loads(await phone.recv())
+            self.assertEqual(info["client_ip"], ips[0])      # shown in the network inspector
+            await phone.send(json.dumps({"type": "join", "username": "phone", "client": "web"}))
+            self.assertEqual(json.loads(await phone.recv())["type"], "join_ok")
+            laptop = await self.join("laptop")
+            await phone.send(json.dumps({"type": "message", "text": "hi from phone"}))
+            self.assertEqual((await self.recv_type(laptop, "message"))["text"], "hi from phone")
+            await laptop.send(json.dumps({"type": "message", "text": "hi from laptop"}))
+            while True:
+                m = await self.recv_type(phone, "message")
+                if m["from"] == "laptop":
+                    break
+            self.assertEqual(m["text"], "hi from laptop")
+            self.assertEqual(self.chat.clients["phone"].via, ips[0])
+            await phone.close()
+            await laptop.close()
+        finally:
+            lan.close()
+            await lan.wait_closed()
+
     async def test_newline_in_text_cannot_inject_a_second_frame(self):
         a = await self.join("web_a")
         b = await self.join("web_b")

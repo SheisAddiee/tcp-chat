@@ -24,6 +24,11 @@ Run locally:
     python server.py
     python web/gateway.py          then open http://localhost:8080
 
+Phone on the same Wi-Fi (classroom demo):
+
+    python lan_demo.py             starts both and prints the address to open
+    (or: python web/gateway.py --lan)
+
 On the VM, Caddy sits in front and adds HTTPS (see deploy/Caddyfile.template).
 
 Needs: pip install -r web/requirements.txt   (only the 'websockets' package)
@@ -59,7 +64,7 @@ from websockets.http11 import Request, Response
 ROOT = Path(__file__).resolve().parent
 sys.path.insert(0, str(ROOT.parent))
 from protocol import MAX_FRAME_BYTES, ProtocolError, encode  # noqa: E402
-from server import GIPHY_URL_RE, blocked_ips, load_dotenv  # noqa: E402
+from server import GIPHY_URL_RE, blocked_ips, lan_addresses, load_dotenv  # noqa: E402
 
 STATIC_DIR = ROOT / "static"
 KEEPALIVE_SECONDS = 20     # server.py drops clients silent for 60 s
@@ -181,6 +186,15 @@ class Gateway:
                                   "text/plain; charset=utf-8", cache=False)
         if path == "/stats.json":
             return await self._stats_response()
+        if path == "/version.json":
+            # Which commit is live. deploy/update.sh writes VERSION; the CI/CD
+            # pipeline reads this after a deploy to prove the new code is running.
+            try:
+                version = (ROOT.parent / "VERSION").read_text().strip() or "dev"
+            except OSError:
+                version = "dev"
+            return self._response(HTTPStatus.OK, json.dumps({"version": version}).encode() + b"\n",
+                                  "application/json", cache=False)
         if path == "/api/gifs":
             ip = self._ip(ws.remote_address, request.headers)
             query = urllib.parse.parse_qs(parsed.query).get("q", [""])[0]
@@ -470,6 +484,11 @@ class Gateway:
                         raise ValueError
                     if message["type"] == "ping":
                         ping_origin.append("browser")
+                    elif message["type"] == "join":
+                        # Tell the server which device this really is; to the
+                        # server every browser otherwise looks like 127.0.0.1.
+                        # Overwritten here, so the browser can't fake it.
+                        message["via"] = ip
                     # Re-encoding guarantees exactly one line per message, so a
                     # browser can never inject extra frames into the TCP stream.
                     await send_tcp(message)
@@ -541,6 +560,12 @@ async def run(args: argparse.Namespace) -> None:
                       turn_secret=os.getenv("TURN_SECRET", "").strip(),
                       turn_port=int(env_float("TURN_PORT", 3478)))
     origins = [o.strip() for o in args.origins.split(",") if o.strip()] or None
+    lan_ips = lan_addresses() if args.host in ("0.0.0.0", "") else []
+    if origins and lan_ips:
+        # A copied server .env may only allow the public site; let the LAN
+        # addresses in too, or phones get a refused WebSocket.
+        origins += [f"http://{ip}:{args.port}" for ip in lan_ips]
+        origins += [f"http://localhost:{args.port}", f"http://127.0.0.1:{args.port}"]
     max_age, max_total = env_float("MEDIA_MAX_AGE_DAYS", 7), env_float("MEDIA_MAX_TOTAL_MB", 500)
 
     async def janitor() -> None:
@@ -557,11 +582,20 @@ async def run(args: argparse.Namespace) -> None:
         max_size=gateway.max_upload + 64 * 1024,
         ping_interval=25, ping_timeout=20,
         server_header=None,
+        # LAN demo: no permessage-deflate, so Wireshark shows the chat text as
+        # plain bytes. (The public site keeps compression on.)
+        compression=None if args.lan else "deflate",
     ) as server:
         log.info("Web gateway on http://%s:%d -> chat server %s:%d (uploads: %s, GIF search: %s, call relay: %s)",
                  args.host, args.port, args.chat_host, args.chat_port,
                  ",".join(sorted(uploads)) or "off", "on" if gateway.giphy_key else "off",
                  f"{gateway.turn_host}:{gateway.turn_port}" if gateway.turn_secret else "off (STUN only)")
+        if lan_ips:
+            log.info("Phones and laptops on the same Wi-Fi can open: %s",
+                     "  or  ".join(f"http://{ip}:{args.port}" for ip in lan_ips))
+        elif args.host in LOOPBACK:
+            log.info("Listening on loopback only (fine behind Caddy). "
+                     "For phones on your Wi-Fi run: python web/gateway.py --lan")
         janitor_task = asyncio.create_task(janitor())
         loop = asyncio.get_running_loop()
         stop = loop.create_future()
@@ -585,7 +619,11 @@ def main() -> None:
     parser.add_argument("--max-per-ip", type=int, default=int(os.getenv("WEB_MAX_PER_IP", "5")))
     parser.add_argument("--origins", default=os.getenv("WEB_ALLOWED_ORIGINS", ""),
                         help="comma-separated, e.g. https://mychat.duckdns.org (empty = allow any)")
+    parser.add_argument("--lan", action="store_true",
+                        help="listen on every network adapter (0.0.0.0) so phones on the same Wi-Fi can connect")
     args = parser.parse_args()
+    if args.lan:
+        args.host = "0.0.0.0"
     logging.basicConfig(level=os.getenv("LOG_LEVEL", "INFO"),
                         format="%(asctime)s %(levelname)s [gateway] %(message)s")
     logging.getLogger("websockets").setLevel(logging.WARNING)

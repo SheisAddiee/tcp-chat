@@ -1,5 +1,7 @@
 # TCP Chat (CSC 423)
 
+[![CI/CD pipeline](https://github.com/SheisAddiee/tcp-chat/actions/workflows/pipeline.yml/badge.svg)](https://github.com/SheisAddiee/tcp-chat/actions/workflows/pipeline.yml)
+
 A multi-user, real-time chat application built directly on TCP sockets in Python, deployed on a Microsoft Azure virtual machine. It uses only the standard library: no frameworks and no `pip install` for the chat itself.
 
 Repository: https://github.com/SheisAddiee/tcp-chat
@@ -224,9 +226,10 @@ closes the connection. The numbers live only in memory and contain no IP address
 | `protocol.py` | Message encoding and framing (shared by server, client and tests) |
 | `server.py` | Multi-client TCP server |
 | `client.py` | Terminal chat client |
+| `lan_demo.py` | One command for the classroom demo: chat between the laptop and a phone on the same Wi-Fi |
 | `test_framing.py` | Framing test against the live server: three messages in one send, one message in 2-byte pieces |
-| `tests/test_chat.py` | Server tests (25 from the assignment + 18 for history, limits, typing, ticks, reactions, replies, attachments, calls and stats) |
-| `tests/test_gateway.py` | 16 tests for the web gateway: bridging, uploads, media serving, stats, GIF parsing, TURN passwords (needs `pip install -r web/requirements.txt`) |
+| `tests/test_chat.py` | Server tests (25 from the assignment + 18 for history, limits, typing, ticks, reactions, replies, attachments, calls and stats + 6 for same-Wi-Fi use) |
+| `tests/test_gateway.py` | 19 tests for the web gateway: bridging, phone-over-Wi-Fi, version endpoint, uploads, media serving, stats, GIF parsing, TURN passwords (needs `pip install -r web/requirements.txt`) |
 | `web/gateway.py` | WebSocket ↔ TCP bridge for browsers; also serves the chat page |
 | `web/static/` | Browser chat page and `/stats` dashboard (HTML, CSS, JS; no external libraries) |
 | `experiments/compare_tcp_udp.py` | TCP vs UDP comparison: numbered messages, loss/order/latency (separate from the chat) |
@@ -239,8 +242,13 @@ closes the connection. The numbers live only in memory and contain no IP address
 | `docs/TEST_LOG.md` | Test log |
 | `docs/PUBLISHING.md` | How the public version is deployed and run |
 | `docs/DEMO.md` | Step-by-step demo script for presenting the project |
+| `docs/LAN_DEMO.md` | Laptop + phone on the same Wi-Fi: setup, firewall, troubleshooting |
 | `deploy/` | systemd services, VM setup script, `publish_web.sh` (HTTPS with Caddy + DuckDNS) |
-| `.github/workflows/` | Tests on every push; Windows client build on every `v*` tag |
+| `.github/workflows/pipeline.yml` | CI/CD: lint and tests (Linux + Windows) on every push; deploy to the VM and smoke-test the live site on `main` ([docs/CICD.md](docs/CICD.md)) |
+| `.github/workflows/release.yml` | Windows client build on every `v*` tag |
+| `deploy/update.sh` | Deploys new code to the VM with a health check and automatic rollback |
+| `deploy/smoke_test.py` | Checks the live site from outside: HTTPS, `/version.json`, TCP port 5000 |
+| `docs/CICD.md` | How the pipeline works and the one-time setup |
 | `.env.example` | Configuration template (copy to `.env`) |
 
 ## Application architecture
@@ -294,6 +302,16 @@ To try the browser version as well (Python 3.10+):
 pip install -r web/requirements.txt
 python web/gateway.py          # then open http://localhost:8080
 ```
+
+### Phone and laptop on the same Wi-Fi
+
+```bash
+python lan_demo.py             # starts server + gateway on 0.0.0.0, prints the link for the phone
+```
+
+The phone opens `http://<laptop-ip>:8080` and the laptop runs
+`python client.py --host <laptop-ip> --username laptop`. Firewall setup and
+troubleshooting are in [docs/LAN_DEMO.md](docs/LAN_DEMO.md).
 
 Chat commands:
 

@@ -1,0 +1,141 @@
+name: CI/CD pipeline
+
+# Every push and pull request:  lint -> test (Linux + Windows)
+# Push to main (after tests pass): deploy to the Azure VM -> smoke-test the live site
+#
+# Deploy needs these repository secrets (Settings > Secrets and variables > Actions):
+#   VM_HOST          public IP of the VM, e.g. 102.37.218.84
+#   VM_USER          SSH user, e.g. azureuser
+#   VM_SSH_KEY       private key of a deploy-only SSH key (NOT your .pem); see docs/CICD.md
+#   VM_KNOWN_HOSTS   optional, output of: ssh-keyscan -H <VM_HOST>
+# and the repository variable CHAT_PUBLIC_HOST (e.g. dessy-tcpchat.duckdns.org).
+# Until the secrets exist, the deploy stage is skipped with a warning.
+
+on:
+  push:
+  pull_request:
+  workflow_dispatch:          # "Run workflow" button: runs tests and deploys main
+
+permissions:
+  contents: read
+
+jobs:
+  lint:
+    name: 1. Lint
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - name: Python syntax and unused names (pyflakes)
+        run: |
+          pip install pyflakes
+          python -m pyflakes server.py client.py protocol.py lan_demo.py web/ tests/ experiments/ deploy/
+      - name: Shell script syntax
+        run: for f in deploy/*.sh; do bash -n "$f" && echo "ok $f"; done
+
+  test:
+    name: 2. Test (${{ matrix.os }}, Python ${{ matrix.python-version }})
+    needs: lint
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { os: ubuntu-latest,  python-version: "3.10" }
+          - { os: ubuntu-latest,  python-version: "3.12" }
+          - { os: windows-latest, python-version: "3.12" }   # the laptop demo runs on Windows
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: ${{ matrix.python-version }}
+      - name: Install gateway dependency
+        run: pip install -r web/requirements.txt
+      - name: Run tests (server, web gateway, same-Wi-Fi)
+        run: python -m unittest discover -s tests -v
+
+  deploy:
+    name: 3. Deploy to Azure VM
+    needs: test
+    if: (github.event_name == 'push' || github.event_name == 'workflow_dispatch') && github.ref == 'refs/heads/main'
+    runs-on: ubuntu-latest
+    environment:
+      name: production
+      url: https://${{ vars.CHAT_PUBLIC_HOST }}
+    concurrency:
+      group: production
+      cancel-in-progress: false      # never stop a deploy halfway
+    outputs:
+      deployed: ${{ steps.check.outputs.configured }}
+      version: ${{ steps.check.outputs.version }}
+    env:
+      VM_HOST: ${{ secrets.VM_HOST }}
+      VM_USER: ${{ secrets.VM_USER }}
+      VM_SSH_KEY: ${{ secrets.VM_SSH_KEY }}
+      VM_KNOWN_HOSTS: ${{ secrets.VM_KNOWN_HOSTS }}
+    steps:
+      - name: Check deploy settings
+        id: check
+        run: |
+          echo "version=${GITHUB_SHA::7}" >> "$GITHUB_OUTPUT"
+          if [ -z "$VM_HOST" ] || [ -z "$VM_USER" ] || [ -z "$VM_SSH_KEY" ]; then
+            echo "::warning::Deploy skipped: add the VM_HOST, VM_USER and VM_SSH_KEY secrets (see docs/CICD.md)."
+            echo "configured=false" >> "$GITHUB_OUTPUT"
+          else
+            echo "configured=true" >> "$GITHUB_OUTPUT"
+          fi
+
+      - uses: actions/checkout@v4
+        if: steps.check.outputs.configured == 'true'
+
+      - name: Set up SSH
+        if: steps.check.outputs.configured == 'true'
+        run: |
+          mkdir -p ~/.ssh && chmod 700 ~/.ssh
+          printf '%s\n' "$VM_SSH_KEY" > ~/.ssh/deploy_key
+          chmod 600 ~/.ssh/deploy_key
+          if [ -n "$VM_KNOWN_HOSTS" ]; then
+            printf '%s\n' "$VM_KNOWN_HOSTS" > ~/.ssh/known_hosts
+          else
+            echo "::warning::VM_KNOWN_HOSTS not set; trusting the VM's key on first sight."
+            ssh-keyscan -T 15 -H "$VM_HOST" > ~/.ssh/known_hosts
+          fi
+          cat > ~/.ssh/config <<EOF
+          Host vm
+            HostName $VM_HOST
+            User $VM_USER
+            IdentityFile ~/.ssh/deploy_key
+            IdentitiesOnly yes
+            ConnectTimeout 20
+            ServerAliveInterval 15
+          EOF
+          ssh vm 'echo "Connected to $(hostname)"'
+
+      - name: Copy this exact commit to the VM
+        if: steps.check.outputs.configured == 'true'
+        run: |
+          git archive --format=tar HEAD | ssh vm \
+            'rm -rf ~/tcp-chat-deploy && mkdir -p ~/tcp-chat-deploy && tar -x -C ~/tcp-chat-deploy'
+
+      - name: Install, restart, health check (rolls back on failure)
+        if: steps.check.outputs.configured == 'true'
+        run: ssh vm "cd ~/tcp-chat-deploy && sudo bash deploy/update.sh ${{ steps.check.outputs.version }}"
+
+      - name: Remove the key from the runner
+        if: always()
+        run: rm -f ~/.ssh/deploy_key
+
+  smoke-test:
+    name: 4. Smoke test live site
+    needs: deploy
+    if: needs.deploy.outputs.deployed == 'true'
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - name: Check https://${{ vars.CHAT_PUBLIC_HOST }} and TCP port 5000 from the internet
+        run: python deploy/smoke_test.py "${{ vars.CHAT_PUBLIC_HOST }}" --expect-version "${{ needs.deploy.outputs.version }}"

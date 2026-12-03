@@ -18,12 +18,14 @@ from __future__ import annotations
 
 import argparse
 import copy
+import ipaddress
 import logging
 import os
 import queue
 import re
 import signal
 import socket
+import sys
 import threading
 import time
 from collections import Counter, deque
@@ -75,6 +77,47 @@ log = logging.getLogger("chat-server")
 
 def now_iso() -> str:
     return datetime.now(timezone.utc).isoformat(timespec="seconds")
+
+
+def lan_addresses() -> list:
+    """
+    IPv4 addresses other devices on the same network can use to reach this
+    machine, best guess first. Connecting a UDP socket sends no packets; it
+    only asks the OS which local address it would use for that route, which
+    is normally the Wi-Fi or Ethernet adapter.
+    """
+    found: list = []
+
+    def add(ip: str) -> None:
+        try:
+            addr = ipaddress.IPv4Address(ip)
+        except ValueError:
+            return
+        if addr.is_loopback or addr.is_link_local or addr.is_unspecified or ip in found:
+            return
+        found.append(ip)
+
+    for target in ("8.8.8.8", "192.168.0.1", "10.255.255.255"):
+        try:
+            with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as probe:
+                probe.connect((target, 80))
+                add(probe.getsockname()[0])
+        except OSError:
+            pass
+    try:
+        for info in socket.getaddrinfo(socket.gethostname(), None, socket.AF_INET):
+            add(info[4][0])
+    except OSError:
+        pass
+    return found
+
+
+def valid_ip(value) -> bool:
+    try:
+        ipaddress.ip_address(value)
+        return True
+    except (TypeError, ValueError):
+        return False
 
 
 def load_dotenv(path: str = ".env") -> None:
@@ -181,6 +224,7 @@ class ClientConnection:
         self.stats = stats
         self.last_typing = 0.0
         self.probe = False                     # a stats request, not a chat user
+        self.via = None                        # real device IP when joined through the web gateway
         self.outbox: "queue.Queue[Optional[bytes]]" = queue.Queue(OUTBOUND_QUEUE_SIZE)
         self.closed = threading.Event()
         self.recent = deque()                  # timestamps for rate limiting
@@ -191,6 +235,8 @@ class ClientConnection:
     @property
     def label(self) -> str:
         name = self.username or "?"
+        if self.via:
+            return f"{name}@{self.via} (via gateway {self.addr[0]}:{self.addr[1]})"
         return f"{name}@{self.addr[0]}:{self.addr[1]}"
 
     def send(self, message: dict) -> bool:
@@ -295,7 +341,14 @@ class ChatServer:
         """Create the listening socket. Returns the actual port (useful when port=0)."""
         self.listener = socket.socket(socket.AF_INET, socket.SOCK_STREAM)  # SOCK_STREAM = TCP
         # Allow restarting immediately even if old connections are in TIME_WAIT
-        self.listener.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+        # (Linux/macOS). Windows already allows that without the option.
+        if sys.platform == "win32":
+            # On Windows SO_REUSEADDR lets a SECOND server bind the same port and
+            # silently take some of the connections. Exclusive use makes a second
+            # copy fail loudly instead ("address already in use").
+            self.listener.setsockopt(socket.SOL_SOCKET, socket.SO_EXCLUSIVEADDRUSE, 1)
+        else:
+            self.listener.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
         self.listener.bind((self.host, self.port))
         self.listener.listen(64)   # backlog: completed handshakes waiting for accept()
         self.listener.settimeout(1.0)  # so the loop can notice shutdown requests
@@ -306,6 +359,12 @@ class ChatServer:
         if self.listener is None:
             self.bind()
         log.info("Listening on %s:%d (TCP)", self.host, self.port)
+        if self.host in ("0.0.0.0", ""):
+            for ip in lan_addresses():
+                log.info("Other devices on this network can connect to %s:%d", ip, self.port)
+        elif self.host in TRUSTED_LOCAL:
+            log.warning("Bound to %s: only this computer can connect. "
+                        "Use --host 0.0.0.0 for phones and other laptops.", self.host)
         while not self.stopping.is_set():
             try:
                 # accept() returns a NEW socket for this client. The listening
@@ -420,8 +479,10 @@ class ChatServer:
         """
         client.sock.settimeout(JOIN_TIMEOUT)
         reader = FrameReader(client.sock, on_bytes=self.stats.add_in)
+        closed_quietly = False
         try:
             msg = reader.read()
+            closed_quietly = msg is None          # FIN before sending anything: a port check
         except (ProtocolError, FrameTooLarge, OSError):
             msg = None
 
@@ -435,6 +496,10 @@ class ChatServer:
             # One-shot statistics request (used by the web gateway's /stats page).
             client.probe = True
             client.send({"type": "stats", **self.snapshot()})
+            client.close()
+            return None
+        if closed_quietly:
+            log.debug("%s:%d connected and closed without joining (port check)", *client.addr)
             client.close()
             return None
         if not msg or msg.get("type") != "join":
@@ -452,6 +517,10 @@ class ChatServer:
                 return reject("username_taken", f"Username '{username}' is already in use")
             client.username = username
             client.kind = msg.get("client") if msg.get("client") in CLIENT_KINDS else "other"
+            # The web gateway adds the browser's real address. Only believe it
+            # from this machine, so a remote client can't claim another IP.
+            if client.addr[0] in TRUSTED_LOCAL and valid_ip(msg.get("via")):
+                client.via = msg["via"]
             self.clients[username.lower()] = client
             users = sorted(c.username for c in self.clients.values())
             kinds = {c.username: c.kind for c in self.clients.values()}

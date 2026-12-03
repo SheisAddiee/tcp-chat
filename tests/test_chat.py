@@ -77,6 +77,29 @@ class ChatServerTests(unittest.TestCase):
             self.assertEqual(reply["type"], "join_ok", reply)
         return c
 
+    # ---- same-Wi-Fi demo (phone <-> laptop) ----
+
+    def test_lan_addresses_never_loopback(self):
+        for ip in server_module.lan_addresses():
+            self.assertFalse(ip.startswith("127."), ip)
+            self.assertNotEqual(ip, "0.0.0.0")
+
+    def test_gateway_device_ip_accepted_from_this_machine(self):
+        c = RawClient(self.port)
+        self.clients.append(c)
+        c.send({"type": "join", "username": "phone", "client": "web", "via": "192.168.1.50"})
+        self.assertEqual(c.recv()["type"], "join_ok")
+        client = self.server.clients["phone"]
+        self.assertEqual(client.via, "192.168.1.50")
+        self.assertIn("192.168.1.50", client.label)
+
+    def test_bad_gateway_device_ip_ignored(self):
+        c = RawClient(self.port)
+        self.clients.append(c)
+        c.send({"type": "join", "username": "odd", "via": "not-an-ip"})
+        self.assertEqual(c.recv()["type"], "join_ok")
+        self.assertIsNone(self.server.clients["odd"].via)
+
     # ---- identification ----
 
     def test_join_returns_online_users(self):
@@ -277,7 +300,8 @@ class ChatServerTests(unittest.TestCase):
         server_module.IDLE_TIMEOUT = 0.5
         done = threading.Event()
         try:
-            alice, bob = self.client("alice"), self.client("bob")
+            alice = self.client("alice")
+            self.client("bob")                              # bob just needs to be online
             alice.sock.settimeout(5)
 
             def keep_alice_alive():
@@ -388,7 +412,8 @@ class ChatServerTests(unittest.TestCase):
         self.assertEqual(bob.recv_type("private")["cid"], "c2")
 
     def test_terminal_style_messages_get_no_ack(self):
-        alice, bob = self.client("alice"), self.client("bob")
+        alice = self.client("alice")
+        self.client("bob")                              # bob just needs to be online
         alice.send({"type": "message", "text": "no cid"})
         alice.send({"type": "ping"})
         self.assertEqual(alice.recv_type("message")["text"], "no cid")
@@ -527,6 +552,68 @@ class ChatServerTests(unittest.TestCase):
         self.assertGreater(stats["bytes_out"], 0)
         self.assertIsNone(probe.recv())                     # server closes after replying
         self.assertNotIn("127.0.0.1", json.dumps(stats))   # no IP addresses exposed
+
+
+
+
+class LanTests(unittest.TestCase):
+    """The server listens on 0.0.0.0, and devices reach it by the LAN address."""
+
+    def setUp(self):
+        ips = server_module.lan_addresses()
+        if not ips:
+            self.skipTest("no network adapter with an IPv4 address")
+        self.ip = ips[0]
+        self.server = ChatServer("0.0.0.0", 0)
+        self.port = self.server.bind()
+        self.thread = threading.Thread(target=self.server.serve_forever, daemon=True)
+        self.thread.start()
+        self.socks = []
+
+    def tearDown(self):
+        for s in self.socks:
+            s.close()
+        self.server.shutdown()
+        self.thread.join(timeout=3)
+
+    def connect(self, host):
+        sock = socket.create_connection((host, self.port), timeout=3)
+        self.socks.append(sock)
+        return sock, FrameReader(sock)
+
+    def test_message_between_lan_and_local_clients(self):
+        phone, phone_r = self.connect(self.ip)
+        laptop, laptop_r = self.connect("127.0.0.1")
+        phone.sendall(encode({"type": "join", "username": "phone"}))
+        self.assertEqual(phone_r.read()["type"], "join_ok")
+        laptop.sendall(encode({"type": "join", "username": "laptop"}))
+        self.assertEqual(laptop_r.read()["type"], "join_ok")
+        self.assertEqual(self.server.clients["phone"].addr[0], self.ip)
+
+        phone.sendall(encode({"type": "message", "text": "from the phone"}))
+        laptop.sendall(encode({"type": "message", "text": "from the laptop"}))
+        got_laptop = got_phone = None
+        while got_laptop is None:
+            m = laptop_r.read()
+            if m["type"] == "message" and m["from"] == "phone":
+                got_laptop = m
+        while got_phone is None:
+            m = phone_r.read()
+            if m["type"] == "message" and m["from"] == "laptop":
+                got_phone = m
+        self.assertEqual(got_laptop["text"], "from the phone")
+        self.assertEqual(got_phone["text"], "from the laptop")
+
+    def test_remote_client_cannot_claim_another_ip(self):
+        sock, reader = self.connect(self.ip)       # not loopback
+        sock.sendall(encode({"type": "join", "username": "faker", "via": "10.9.9.9"}))
+        self.assertEqual(reader.read()["type"], "join_ok")
+        self.assertIsNone(self.server.clients["faker"].via)
+
+    def test_second_server_on_same_port_fails(self):
+        other = ChatServer("0.0.0.0", self.port)
+        with self.assertRaises(OSError):
+            other.bind()
 
 
 if __name__ == "__main__":
